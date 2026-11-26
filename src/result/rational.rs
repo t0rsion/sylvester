@@ -14,8 +14,8 @@ impl ResultEnvelope {
     ///
     /// The record's provenance claim has no effect. The input and basis are
     /// parsed into one rational ring, then checked under one absolute
-    /// deadline and one cumulative memory cap. Rational records carry no
-    /// certificate contract.
+    /// deadline and one cumulative memory cap. An attached certificate has
+    /// no effect on the check.
     pub fn check_rational(&self, budget: Budget) -> Result<RationalEqualityCheck, EnvelopeError> {
         let limits = ComputeLimits::of_budget(&budget);
         check(&limits, 0)?;
@@ -45,15 +45,10 @@ impl ResultEnvelope {
             ));
         }
         self.check_claim_shape()?;
-        if self.certificate.is_some() {
-            return Err(EnvelopeError::Format(
-                "rational records have no certificate contract".into(),
-            ));
-        }
-        Ok(())
+        self.check_rational_certificate_shape()
     }
 
-    fn rational_ring(&self) -> Result<PolynomialRing<Rationals>, EnvelopeError> {
+    pub(super) fn rational_ring(&self) -> Result<PolynomialRing<Rationals>, EnvelopeError> {
         PolynomialRing::rationals(&self.variables).map_err(EnvelopeError::Ring)
     }
 }

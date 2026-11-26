@@ -538,10 +538,246 @@ fn verify_rejects_a_file_past_the_byte_cap() {
 }
 
 #[test]
-fn certify_over_the_rationals_is_a_usage_error() {
-    let run = sylv(&["certify", &input("cyclic3-q.text")]);
-    assert_eq!(run.code, 2);
-    assert!(run.err.contains("no certified path"), "{}", run.err);
+fn verify_stops_at_the_work_cap_and_accepts_under_a_larger_one() {
+    let path = scratch("work-capped.cert");
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    let stopped = sylv(&["verify", &text_of(&path), "--max-work-units", "10"]);
+    assert_eq!(stopped.code, 3, "{}", stopped.err);
+    let accepted = sylv(&["verify", &text_of(&path), "--max-work-units", "1000000000"]);
+    assert_eq!(accepted.code, 0, "{}", accepted.err);
+}
+
+/// The reduced basis of the twisted cubic over `Q`.
+const TWISTED_CUBIC_Q: &str = "\
+# vars: x, y, z, w
+# coefficients: rationals
+y^2 - x*z
+y*z - x*w
+z^2 - y*w
+";
+
+/// The reduced basis of `x^2 + y - 1, x*y - 2` over `Q`.
+const AFFINE_Q: &str = "\
+# vars: x, y
+# coefficients: rationals
+x^2 + y - 1
+x*y - 2
+y^2 + 2*x - y
+";
+
+#[test]
+fn certify_over_the_rationals_certifies_a_homogeneous_system() {
+    let path = scratch("twisted-cubic.cert");
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    assert_eq!(run.out, TWISTED_CUBIC_Q);
+    assert!(
+        run.err.contains("isolated verifier accepted"),
+        "{}",
+        run.err
+    );
+    assert!(run.err.contains("homogeneous input"), "{}", run.err);
+    let bytes = fs::read(&path).expect("the certificate file");
+    assert_eq!(&bytes[..7], b"SYLVQB\x03");
+
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 0, "{}", verified.err);
+    assert!(verified.out.contains("x2^2 - x1*x3"), "{}", verified.out);
+    assert!(
+        verified.err.contains("homogeneous input"),
+        "{}",
+        verified.err
+    );
+    assert!(verified.err.contains("prime "), "{}", verified.err);
+    assert!(
+        verified.err.contains("reduced Gröbner basis"),
+        "{}",
+        verified.err
+    );
+}
+
+#[test]
+fn certify_over_the_rationals_certifies_an_affine_system() {
+    let path = scratch("affine.cert");
+    let run = sylv(&[
+        "certify",
+        &input("affine-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    assert_eq!(run.out, AFFINE_Q);
+    assert!(run.err.contains("affine input"), "{}", run.err);
+    assert!(run.err.contains("homogenization"), "{}", run.err);
+
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 0, "{}", verified.err);
+    assert!(verified.err.contains("affine input"), "{}", verified.err);
+}
+
+const AFFINE_FRACTIONS_VERIFIED: &str = "\
+# vars: x1, x2
+# coefficients: rationals
+x1^2 + 1/2*x2 - 1/2
+x1*x2 - 2/3
+x2^2 + 4/3*x1 - x2
+";
+
+#[test]
+fn verify_prints_exactly_the_affine_basis_under_synthetic_names() {
+    let path = scratch("affine-fractions.cert");
+    let run = sylv(&[
+        "certify",
+        &input("affine-fractions-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 0, "{}", verified.err);
+    assert_eq!(verified.out, AFFINE_FRACTIONS_VERIFIED);
+}
+
+#[test]
+fn verify_refuses_json_output_before_it_reads_the_bytes() {
+    for quiet in [false, true] {
+        let mut args = vec!["verify", "no-such-certificate", "--out-format", "json"];
+        if quiet {
+            args.push("--quiet");
+        }
+        let run = sylv(&args);
+        assert_eq!(run.code, 2, "quiet {quiet}: {}", run.err);
+        assert!(run.out.is_empty(), "{}", run.out);
+        assert!(
+            run.err.contains("JSON output is available"),
+            "quiet {quiet}: {}",
+            run.err
+        );
+    }
+}
+
+#[test]
+fn gb_certified_works_over_the_rationals() {
+    let run = sylv(&["gb", &input("twisted-cubic-q.text"), "--certified"]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    assert_eq!(run.out, TWISTED_CUBIC_Q);
+}
+
+#[test]
+fn certify_takes_a_correct_basis_over_the_rationals() {
+    let path = scratch("supplied.cert");
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--basis",
+        &input("twisted-cubic-basis-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    assert_eq!(run.out, TWISTED_CUBIC_Q);
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 0, "{}", verified.err);
+}
+
+#[test]
+fn certify_rejects_a_wrong_basis_over_the_rationals() {
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--basis",
+        &input("twisted-cubic-wrong-basis-q.text"),
+    ]);
+    assert_eq!(run.code, 1, "{}", run.err);
+    assert!(run.out.is_empty(), "{}", run.out);
+    assert!(run.err.contains("rejected"), "{}", run.err);
+    assert!(run.err.contains("supplied basis"), "{}", run.err);
+}
+
+#[test]
+fn certify_reports_an_inconclusive_basis_without_calling_it_wrong() {
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--basis",
+        &input("twisted-cubic-larger-basis-q.text"),
+    ]);
+    assert_eq!(run.code, 6, "{}", run.err);
+    assert!(run.out.is_empty(), "{}", run.out);
+    assert!(run.err.contains("inconclusive"), "{}", run.err);
+    assert!(
+        run.err.contains("does not show that the basis is wrong"),
+        "{}",
+        run.err
+    );
+}
+
+#[test]
+fn certify_basis_over_a_prime_field_is_a_usage_error() {
+    let run = sylv(&[
+        "certify",
+        &input("cyclic3.text"),
+        "--basis",
+        &input("cyclic3-basis.text"),
+    ]);
+    assert_eq!(run.code, 2, "{}", run.err);
+    assert!(run.err.contains("--basis"), "{}", run.err);
+}
+
+#[test]
+fn verify_refuses_a_truncated_rational_certificate() {
+    let path = scratch("truncated-q.cert");
+    let run = sylv(&[
+        "certify",
+        &input("twisted-cubic-q.text"),
+        "--certificate",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    let bytes = fs::read(&path).expect("the certificate file");
+    fs::write(&path, &bytes[..bytes.len() / 2]).expect("the truncated certificate");
+
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 1, "{}", verified.err);
+    assert!(verified.out.is_empty());
+    assert!(verified.err.contains("rejected"), "{}", verified.err);
+}
+
+#[test]
+fn a_rational_json_record_carries_a_certificate_verify_accepts() {
+    let path = scratch("rational-record.json");
+    let run = sylv(&[
+        "certify",
+        &input("affine-q.text"),
+        "--out-format",
+        "json",
+        "-o",
+        &text_of(&path),
+    ]);
+    assert_eq!(run.code, 0, "{}", run.err);
+    let record = fs::read_to_string(&path).expect("the record");
+    assert!(record.contains("\"certificate\""));
+    assert!(record.contains("\"claimed_provenance\": \"certified\""));
+
+    let verified = sylv(&["verify", &text_of(&path)]);
+    assert_eq!(verified.code, 0, "{}", verified.err);
+    assert_eq!(verified.out, AFFINE_Q);
+    assert!(
+        verified.err.contains("The record states"),
+        "{}",
+        verified.err
+    );
 }
 
 #[test]

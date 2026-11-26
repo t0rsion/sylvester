@@ -123,9 +123,10 @@ argument. The repair removed the criterion. The classic engine never used it.
 backend modulo a descending sequence of 31-bit primes, combines the runs
 by the Chinese remainder theorem, and lifts the result by rational
 reconstruction (`src/compute/modular`). No isolated verifier checks the
-vote over leading monomial sets, the combination, or the lift, and there
-is no certified path over `Q`: `groebner_basis_certified` exists on
-`Ideal<PrimeField>` alone. `GroebnerBasis::<Rationals>::lift` reports what
+vote over leading monomial sets, the combination, or the lift.
+`certify_basis` and `groebner_basis_certified` on `Ideal<Rationals>` check
+the finished result, not the computation, and the next entry states their
+limits. `GroebnerBasis::<Rationals>::lift` reports what
 the stopping rule established, through `Established`. The default rule,
 `RationalStop::Unchanged`, establishes nothing about the ideal: it stops
 once the lifted basis agrees with itself over a fixed number of further
@@ -140,6 +141,46 @@ memory ledger of a rational run also carries an estimate, not a measured
 figure: `DomainOps::heap_bytes` over `Rationals` reports the used bits of
 a `BigRational`'s numerator and denominator rounded up to limbs, because
 `num-bigint` does not expose its allocated capacity (`src/ring/rational.rs`).
+
+### Rational certification has limits
+
+`Ideal::<Rationals>::certify_basis` and `groebner_basis_certified` write a
+`sylv-gb-cert-v3` certificate, and an isolated verifier must accept it
+before the call returns. Acceptance establishes that the input list in the
+certificate and the basis generate the same ideal over `Q`, and that the
+basis is the reduced Gröbner basis of that ideal. It does not certify the
+heuristic driver.
+
+- An affine input is certified through homogenization. The call needs the
+  reduced basis `H` of the homogenized input, and the heuristic driver
+  computes `H`. If the driver computes a wrong `H`, the call ends in
+  `AuxiliaryRejected` or `Inconclusive` even when the basis is correct. `H`
+  can be larger than the basis. In the probe record, the `H` of affine
+  cyclic-5 has 2.32 times the terms of `G` (Table 4 of
+  `benchmarks/gb-comparison/records/2026-11-25-homogeneous-probe/REPORT.md`).
+- `RationalCertifyError::Inconclusive` and `AuxiliaryRejected` are not
+  refutations. A candidate can be correct and still end `Inconclusive`,
+  and an `AuxiliaryRejected` finding is about `H`, not the candidate.
+- A correct basis can be uncertifiable within the tried primes. The call
+  tries at most three primes. If at each one the leading monomials of the
+  prime-field basis fail to divide those of the candidate, the call reports
+  `Inconclusive`. For an affine input (kind 1) the test runs against the
+  auxiliary basis `H`, not `G`. A caller cannot raise the number of primes.
+- The verifier caps one numerator or denominator at
+  `Limits::max_coefficient_bytes`. The certifying calls keep the default of
+  1 MiB. A coefficient above it ends the call in `VerifierExhausted`. The
+  bytes were written in memory and are discarded, so no certificate is
+  returned.
+- The certifying calls run the verifier with no work cap. A standalone
+  verifier at default `Limits` stops at `max_work_units` (4000000000) on a
+  large certificate, which carries no verdict. In the certification record
+  this happens for katsura-7-q (532508 bytes) and eco-9-q (1673346 bytes)
+  (`benchmarks/gb-comparison/records/2026-11-26-rational-certification/REPORT.md`).
+  `sylv verify --max-work-units` and the `max_work_units` field of `Limits`
+  raise the cap.
+- The verifier is trusted, unproven code. Its tests include malformed
+  data, cap boundaries, deadline boundaries, and fixed byte vectors. It is
+  not machine-checked.
 
 ### Hilbert series has no work bound
 
@@ -277,9 +318,10 @@ prior records stay under `benchmarks/gb-comparison/records/`.
 
 ## Certification boundary
 
-Classic writes `sylv-gb-cert-v1`. F4 writes `sylv-gb-cert-v2`. Each verifier
-implements its own arithmetic, monomials, polynomials, decoder, and checks.
-Engine code does not enter either verifier tree.
+Classic writes `sylv-gb-cert-v1`. F4 writes `sylv-gb-cert-v2`. Rational
+certification writes `sylv-gb-cert-v3`. Each verifier implements its own
+arithmetic, monomials, polynomials, decoder, and checks. Engine code does
+not enter a verifier tree.
 
 Acceptance establishes input membership, basis membership, Buchberger's
 criterion, and reduced canonical form. It therefore establishes the unique

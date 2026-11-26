@@ -9,7 +9,7 @@
 
 mod check;
 mod crt;
-mod primes;
+pub(crate) mod primes;
 mod reconstruct;
 
 use std::collections::BTreeMap;
@@ -87,7 +87,27 @@ pub(crate) fn groebner_basis(
     generators: &[Polynomial<Rationals>],
     options: &RationalOptions,
 ) -> Result<Outcome, ComputeError> {
-    let input = Input::new(ring, generators, options).map_err(RunError::reported)?;
+    groebner_basis_within(
+        ring,
+        generators,
+        options,
+        &ComputeLimits::of(&options.compute),
+    )
+}
+
+/// Compute the reduced Gröbner basis over `Q` under limits a larger call
+/// shares.
+///
+/// The deadline, the memory limit, and the cancellation flag of `limits`
+/// replace the ones `options` would give. The thread count is still the
+/// one `options` names.
+pub(crate) fn groebner_basis_within(
+    ring: &PolynomialRing<Rationals>,
+    generators: &[Polynomial<Rationals>],
+    options: &RationalOptions,
+    limits: &ComputeLimits,
+) -> Result<Outcome, ComputeError> {
+    let input = Input::new(ring, generators, options, limits).map_err(RunError::reported)?;
     let mut state = State::new();
     state.run(&input).map_err(RunError::reported)
 }
@@ -122,10 +142,11 @@ impl<'a> Input<'a> {
         ring: &'a PolynomialRing<Rationals>,
         generators: &[Polynomial<Rationals>],
         options: &RationalOptions,
+        limits: &ComputeLimits,
     ) -> Result<Self, RunError> {
         let limits = ComputeLimits {
             threads: Some(1),
-            ..ComputeLimits::of(&options.compute)
+            ..limits.clone()
         };
         let generators: Vec<Polynomial<Rationals>> = generators
             .iter()
@@ -716,7 +737,7 @@ fn run_one(
 /// A prime that divides the leading coefficient of a cleared generator is
 /// skipped before any run starts, because the image of that generator
 /// leads on another monomial.
-fn usable(prime: u64, cleared: &[ClearedPolynomial]) -> bool {
+pub(crate) fn usable(prime: u64, cleared: &[ClearedPolynomial]) -> bool {
     cleared.iter().all(|f| match f.leading_coefficient() {
         Some(coeff) => residue(coeff, prime) != 0,
         None => true,

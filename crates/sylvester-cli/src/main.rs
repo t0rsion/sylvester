@@ -28,8 +28,9 @@ use format::{DomainClaim, Format, Header, Reading, Rendered};
 use sylvester::{
     Backend, BasisError, Budget, CertifyError, ComputeError, ComputeOptions, ComputeReport, Domain,
     EnvelopeError, EqualityCheckError, Established, ExpressionError, GroebnerBasis, HilbertError,
-    HilbertSeries, NormalFormError, Polynomial, PolynomialRing, PrimeField, RationalEqualityCheck,
-    RationalOptions, RationalStop, Rationals, ResultEnvelope, RingError, verify,
+    HilbertSeries, NormalFormError, Polynomial, PolynomialRing, PrimeField, RationalCertifyError,
+    RationalEqualityCheck, RationalOptions, RationalStop, Rationals, ResultEnvelope, RingError,
+    verify,
 };
 
 fn main() -> ExitCode {
@@ -50,8 +51,8 @@ fn main() -> ExitCode {
 ///
 /// The codes are the ones `docs/rational-design.md` section 8.4 lists: 1 for
 /// certificate bytes the verifier rejected, 2 for usage and input, 3 for a
-/// resource or structural limit, 4 for a defect in this crate, and 5 for a
-/// file that cannot be read or written.
+/// resource or structural limit, 4 for a defect in this crate, 5 for a
+/// file that cannot be read or written, and 6 for an inconclusive outcome.
 struct Fault {
     code: u8,
     message: String,
@@ -98,6 +99,15 @@ impl Fault {
         }
     }
 
+    /// Certification could not confirm the candidate and did not refute it.
+    fn inconclusive(message: impl Into<String>) -> Fault {
+        Fault {
+            code: 6,
+            message: message.into(),
+            silent: false,
+        }
+    }
+
     /// A file that cannot be read or written.
     fn io(message: impl Into<String>) -> Fault {
         Fault {
@@ -132,7 +142,7 @@ impl Fault {
     version,
     about = "Gröbner bases and finite quotient algebras over prime fields and rationals",
     long_about = "Compute Gröbner bases and inspect finite quotient algebras under the grevlex order.\n\
-        Certify prime-field bases and verify certificates.\n\n\
+        Certify bases and verify certificates.\n\n\
         A system is read from a file or from standard input in one of four formats:\n\
         ms (msolve), syl (the benchmark format), text (the crate's own syntax),\n\
         and json (a sylv-result-v1 computation record).\n\
@@ -149,7 +159,7 @@ enum Command {
     /// Compute the reduced Gröbner basis of an ideal.
     #[command(alias = "basis")]
     Gb(GbArgs),
-    /// Compute the basis, certify it, and write the certificate.
+    /// Certify a basis, computed or supplied, and write the certificate.
     Certify(CertifyArgs),
     /// Reduce a polynomial modulo a basis and print the remainder.
     #[command(name = "normal-form", alias = "nf")]
@@ -275,6 +285,14 @@ struct CertifyArgs {
     /// Write the accepted certificate to this file.
     #[arg(long, value_name = "PATH")]
     certificate: Option<PathBuf>,
+    /// Certify the basis in this file instead of computing one. The
+    /// system must be over the rational numbers.
+    #[arg(long, value_name = "BASIS_FILE")]
+    basis: Option<String>,
+    /// The format of the basis file. The default is the extension, or text
+    /// on standard input.
+    #[arg(long, value_name = "F", requires = "basis")]
+    basis_format: Option<Format>,
 }
 
 /// A basis and one polynomial, from two sources.
@@ -354,6 +372,11 @@ struct VerifyArgs {
     /// it.
     #[arg(long, value_name = "N", value_parser = parse::bytes)]
     max_bytes: Option<usize>,
+    /// Stop the verifier after it charges this many work units. The
+    /// default is the verifier's default cap. A stop on this cap carries no
+    /// verdict.
+    #[arg(long, value_name = "N")]
+    max_work_units: Option<u64>,
     /// Stop the verifier after this many seconds.
     #[arg(long, value_name = "SECS")]
     timeout: Option<f64>,
@@ -408,20 +431,29 @@ fn run(started: Instant, cli: Cli) -> Result<(), Fault> {
                 started,
                 args.system,
                 args.out,
-                certified,
-                args.certificate,
-                args.report,
-                args.check_equality,
+                BasisRequest {
+                    certified,
+                    certificate: args.certificate,
+                    report: args.report,
+                    check_equality: args.check_equality,
+                    basis: None,
+                },
             )
         }
         Command::Certify(args) => basis_command(
             started,
             args.system,
             args.out,
-            true,
-            args.certificate,
-            false,
-            false,
+            BasisRequest {
+                certified: true,
+                certificate: args.certificate,
+                report: false,
+                check_equality: false,
+                basis: args.basis.map(|path| BasisFile {
+                    path,
+                    format: args.basis_format,
+                }),
+            },
         ),
         Command::NormalForm(args) => divide_command(
             started,
@@ -1051,15 +1083,34 @@ fn reject_rational_options(engine: &EngineArgs) -> Result<(), Fault> {
     Ok(())
 }
 
-fn basis_command(
-    started: Instant,
-    system: SystemArgs,
-    out: OutputArgs,
+/// A basis the command certifies instead of computing.
+struct BasisFile {
+    path: String,
+    format: Option<Format>,
+}
+
+/// What `gb` and `certify` ask of one run.
+struct BasisRequest {
     certified: bool,
     certificate: Option<PathBuf>,
     report: bool,
     check_equality: bool,
+    basis: Option<BasisFile>,
+}
+
+fn basis_command(
+    started: Instant,
+    system: SystemArgs,
+    out: OutputArgs,
+    request: BasisRequest,
 ) -> Result<(), Fault> {
+    let BasisRequest {
+        certified,
+        certificate,
+        report,
+        check_equality,
+        basis,
+    } = request;
     let reporter = system.progress.reporter();
     reject_output_collision(out.output.as_deref(), certificate.as_deref())?;
     reporter.phase("read");
@@ -1074,13 +1125,23 @@ fn basis_command(
         &deadline,
         0,
     )?;
-    let resolved = resolve(&[&source], &system.ring)?;
+    let basis_source = load_basis_file(
+        basis.as_ref(),
+        &system,
+        &mut stdin_taken,
+        &deadline,
+        &source,
+    )?;
+    let mut sources = vec![&source];
+    sources.extend(basis_source.as_ref());
+    let resolved = resolve(&sources, &system.ring)?;
     let header = Header {
         names: &resolved.names,
         domain: resolved.domain,
     };
     let command = BasisCommand {
         source: &source,
+        basis_source: basis_source.as_ref(),
         resolved: &resolved,
         system: &system,
         deadline: &deadline,
@@ -1092,15 +1153,40 @@ fn basis_command(
         check_equality,
         reporter,
     };
-    match build_ring(&resolved)? {
-        AnyRing::Prime(ring) => prime_basis_command(ring, command)?,
-        AnyRing::Rational(ring) => rational_basis_command(ring, command)?,
+    run_basis_command(&resolved, command)
+}
+
+fn load_basis_file(
+    basis: Option<&BasisFile>,
+    system: &SystemArgs,
+    stdin_taken: &mut bool,
+    deadline: &Deadline,
+    source: &Source,
+) -> Result<Option<Source>, Fault> {
+    match basis {
+        Some(file) => Ok(Some(load(
+            &file.path,
+            file.format,
+            stdin_taken,
+            deadline.budget(&system.limits)?,
+            system.limits.memory,
+            deadline,
+            source_memory_estimate(source),
+        )?)),
+        None => Ok(None),
     }
-    Ok(())
+}
+
+fn run_basis_command(resolved: &Resolved, command: BasisCommand<'_>) -> Result<(), Fault> {
+    match build_ring(resolved)? {
+        AnyRing::Prime(ring) => prime_basis_command(ring, command),
+        AnyRing::Rational(ring) => rational_basis_command(ring, command),
+    }
 }
 
 struct BasisCommand<'a> {
     source: &'a Source,
+    basis_source: Option<&'a Source>,
     resolved: &'a Resolved,
     system: &'a SystemArgs,
     deadline: &'a Deadline,
@@ -1113,11 +1199,24 @@ struct BasisCommand<'a> {
     reporter: progress::Reporter,
 }
 
+impl BasisCommand<'_> {
+    fn sources(&self) -> Vec<&Source> {
+        let mut sources = vec![self.source];
+        sources.extend(self.basis_source);
+        sources
+    }
+}
+
 fn prime_basis_command(
     ring: PolynomialRing<PrimeField>,
     command: BasisCommand<'_>,
 ) -> Result<(), Fault> {
     command.reporter.phase("parse");
+    if command.basis_source.is_some() {
+        return Err(Fault::usage(
+            "--basis applies only to the rational numbers, the one domain with a certificate for a supplied basis",
+        ));
+    }
     if command.check_equality {
         return Err(Fault::usage(
             "--check-equality applies only to the rational numbers",
@@ -1138,7 +1237,7 @@ fn prime_basis_command(
         &command.system.engine,
         &command.system.limits,
         command.deadline,
-        &[command.source],
+        &command.sources(),
         parsed_held,
     )?;
     if command.certified {
@@ -1188,9 +1287,9 @@ fn rational_basis_command(
     command: BasisCommand<'_>,
 ) -> Result<(), Fault> {
     command.reporter.phase("parse");
-    if command.certified {
+    if command.certified && command.check_equality {
         return Err(Fault::usage(
-            "the rational numbers have no certified path, so --certified and --certificate do not apply",
+            "--check-equality does not apply with --certified, because the certificate is the check",
         ));
     }
     let generators = parse(
@@ -1203,23 +1302,115 @@ fn rational_basis_command(
     )?;
     let parsed_held = polynomials_memory_estimate(&generators);
     let ideal = ring.ideal(generators).map_err(of_ring)?;
+    if command.certified {
+        return rational_certified(&ring, &ideal, parsed_held, &command);
+    }
+    rational_computed(&ideal, parsed_held, &command)
+}
+
+fn rational_computed(
+    ideal: &sylvester::Ideal<Rationals>,
+    parsed_held: usize,
+    command: &BasisCommand<'_>,
+) -> Result<(), Fault> {
     let options = rational_options_after_sources_with_held(
         &command.system.engine,
         &command.system.limits,
         command.deadline,
-        &[command.source],
+        &command.sources(),
         parsed_held,
     )?;
     command.reporter.phase("compute");
-    let (basis, report) = rational_computation(&ideal, options, command.report)?;
-    let equality = rational_equality(&ideal, &basis, &command)?;
+    let (basis, report) = rational_computation(ideal, options, command.report)?;
+    let equality = rational_equality(ideal, &basis, command)?;
     command.reporter.phase("output");
-    write_rational_result(&ideal, &basis, &command, equality.as_ref())?;
+    write_rational_result(ideal, &basis, command, equality.as_ref(), None, || Ok(()))?;
     if let Some(report) = report {
         write_report(&report, equality.is_some())
     } else {
         Ok(())
     }
+}
+
+/// Certify over `Q`: compute a basis, or take the one in `--basis`.
+fn rational_certified(
+    ring: &PolynomialRing<Rationals>,
+    ideal: &sylvester::Ideal<Rationals>,
+    parsed_held: usize,
+    command: &BasisCommand<'_>,
+) -> Result<(), Fault> {
+    let supplied = match command.basis_source {
+        Some(source) => Some(supplied_rational_basis(ring, source, parsed_held, command)?),
+        None => None,
+    };
+    let held = parsed_held.saturating_add(supplied.as_ref().map_or(0, basis_memory_estimate));
+    let options = rational_options_after_sources_with_held(
+        &command.system.engine,
+        &command.system.limits,
+        command.deadline,
+        &command.sources(),
+        held,
+    )?;
+    command.reporter.phase("compute");
+    let accepted = match &supplied {
+        Some(basis) => ideal.certify_basis(basis, options),
+        None => ideal.groebner_basis_certified(options),
+    }
+    .map_err(|error| of_rational_certify(error, supplied.is_some()))?;
+    command.reporter.phase("output");
+    write_rational_result(
+        ideal,
+        accepted.basis(),
+        command,
+        None,
+        Some(&accepted),
+        || {
+            if let Some(path) = command.certificate {
+                write_bytes(path, accepted.certificate())?;
+            }
+            eprintln!("{}", certified_statement(&accepted));
+            Ok(())
+        },
+    )
+}
+
+/// Parse and validate the `--basis` file over `Q`.
+fn supplied_rational_basis(
+    ring: &PolynomialRing<Rationals>,
+    source: &Source,
+    parsed_held: usize,
+    command: &BasisCommand<'_>,
+) -> Result<GroebnerBasis<Rationals>, Fault> {
+    let polynomials = parse_with_held(
+        ring,
+        source,
+        &command.resolved.names,
+        false,
+        command.deadline,
+        &command.system.limits,
+        source_memory_estimate(command.source).saturating_add(parsed_held),
+    )?;
+    let held = parsed_held.saturating_add(polynomials_memory_estimate(&polynomials));
+    let budget = budget_after_sources_with_held(
+        command.deadline,
+        &command.system.limits,
+        &command.sources(),
+        held,
+    )?;
+    GroebnerBasis::<Rationals>::from_polynomials(ring, polynomials, budget).map_err(of_basis)
+}
+
+/// What the isolated verifier's acceptance establishes, for a person.
+fn certified_statement(accepted: &sylvester::CertifiedRationalBasis) -> String {
+    let kind = if accepted.is_affine() {
+        "affine input, certified through homogenization"
+    } else {
+        "homogeneous input"
+    };
+    format!(
+        "sylv: an isolated verifier accepted a sylv-gb-cert-v3 certificate ({kind}). \
+         The input and the basis generate the same ideal over Q, and the basis is its reduced Gröbner basis."
+    )
 }
 
 fn rational_computation(
@@ -1252,7 +1443,7 @@ fn rational_equality(
             budget_after_sources_with_held(
                 command.deadline,
                 &command.system.limits,
-                &[command.source],
+                &command.sources(),
                 ideal_memory_estimate(ideal).saturating_add(basis_memory_estimate(basis)),
             )?,
         )
@@ -1730,21 +1921,51 @@ fn verify_command(started: Instant, args: VerifyArgs) -> Result<(), Fault> {
     } else {
         args.progress.reporter()
     };
+    if args.out_format == Format::Json {
+        return Err(Fault::usage(
+            "JSON output is available for Gröbner basis results only",
+        ));
+    }
     reporter.phase("read");
     let deadline = Deadline::new(started, args.timeout)?;
+    let mut limits = verify_limits(&args);
+    let bytes = read_capped(&args.certificate, limits.max_bytes, &deadline)?;
+    reporter.phase("verify");
+    let verified = verify_record_or_certificate(&bytes, &mut limits, &deadline)?;
+    if args.quiet {
+        return Ok(());
+    }
+    match verified {
+        Accepted::Prime(verified, names, synthetic) => {
+            print_prime(&verified, &names, synthetic, args, &reporter)
+        }
+        Accepted::Rational(verified, names, synthetic) => {
+            print_rational(&verified, &names, synthetic, args, &reporter)
+        }
+    }
+}
+
+fn verify_limits(args: &VerifyArgs) -> verify::Limits {
     let mut limits = verify::Limits::default();
     if let Some(max_bytes) = args.max_bytes {
         limits.max_bytes = max_bytes;
     }
-    let bytes = read_capped(&args.certificate, limits.max_bytes, &deadline)?;
-    reporter.phase("verify");
-    let (verified, names, synthetic_names) =
-        verify_record_or_certificate(&bytes, &mut limits, &deadline)?;
-    if args.quiet {
-        return Ok(());
+    if let Some(max_work_units) = args.max_work_units {
+        limits.max_work_units = max_work_units;
     }
+    limits
+}
+
+/// Print the basis of an accepted prime-field certificate.
+fn print_prime(
+    verified: &verify::VerifiedGb,
+    names: &[String],
+    synthetic_names: bool,
+    args: VerifyArgs,
+    reporter: &progress::Reporter,
+) -> Result<(), Fault> {
     let header = Header {
-        names: &names,
+        names,
         domain: DomainClaim::Prime(verified.modulus()),
     };
     let rendered: Vec<Rendered> = verified
@@ -1767,36 +1988,125 @@ fn verify_command(started: Instant, args: VerifyArgs) -> Result<(), Fault> {
     Ok(())
 }
 
+/// A certificate the verifier accepted, with the names to print it under.
+enum Accepted {
+    Prime(verify::VerifiedGb, Vec<String>, bool),
+    Rational(verify::VerifiedRationalGb, Vec<String>, bool),
+}
+
+/// The first seven bytes of a `sylv-gb-cert-v3` certificate: `SYLVQB`, then
+/// format 3. The verifier checks the revision.
+const V3_MAGIC: &[u8] = b"SYLVQB\x03";
+
+fn synthetic_names(count: usize) -> Vec<String> {
+    (1..=count).map(|index| format!("x{index}")).collect()
+}
+
 fn verify_record_or_certificate(
     bytes: &[u8],
     limits: &mut verify::Limits,
     deadline: &Deadline,
-) -> Result<(verify::VerifiedGb, Vec<String>, bool), Fault> {
+) -> Result<Accepted, Fault> {
+    if bytes.starts_with(V3_MAGIC) {
+        set_verifier_deadline(limits, deadline)?;
+        let verified =
+            verify::verify_rational_with_limits(bytes, limits).map_err(of_verifier_error)?;
+        let names = synthetic_names(verified.nvars());
+        return Ok(Accepted::Rational(verified, names, true));
+    }
     match ResultEnvelope::from_json(bytes, deadline.timed_budget()?) {
-        Ok(record) => {
-            let verified = record
-                .verify_prime(limits, deadline.timed_budget()?)
-                .map_err(of_record_verification)?;
-            Ok((verified, record.variables().to_vec(), false))
-        }
+        Ok(record) => verify_record(&record, limits, deadline),
         Err(EnvelopeError::Format(_)) => {
-            if let Some(remaining) = deadline.remaining()? {
-                limits.deadline = Instant::now().checked_add(remaining);
-            }
-            let verified = verify::verify_with_limits(bytes, limits).map_err(|error| {
-                if error.is_exhaustion() {
-                    Fault::limit(format!("the verifier stopped: {error}"))
-                } else {
-                    Fault::rejected(format!("the verifier rejected the certificate: {error}"))
-                }
-            })?;
-            let names = (1..=verified.nvars())
-                .map(|index| format!("x{index}"))
-                .collect();
-            Ok((verified, names, true))
+            set_verifier_deadline(limits, deadline)?;
+            let verified = verify::verify_with_limits(bytes, limits).map_err(of_verifier_error)?;
+            let names = synthetic_names(verified.nvars());
+            Ok(Accepted::Prime(verified, names, true))
         }
         Err(error) => Err(of_record_verification(error)),
     }
+}
+
+fn verify_record(
+    record: &ResultEnvelope,
+    limits: &verify::Limits,
+    deadline: &Deadline,
+) -> Result<Accepted, Fault> {
+    let names = record.variables().to_vec();
+    if matches!(record.domain(), sylvester::EnvelopeDomain::Rationals) {
+        let verified = record
+            .verify_rational(limits, deadline.timed_budget()?)
+            .map_err(of_record_verification)?;
+        Ok(Accepted::Rational(verified, names, false))
+    } else {
+        let verified = record
+            .verify_prime(limits, deadline.timed_budget()?)
+            .map_err(of_record_verification)?;
+        Ok(Accepted::Prime(verified, names, false))
+    }
+}
+
+fn set_verifier_deadline(limits: &mut verify::Limits, deadline: &Deadline) -> Result<(), Fault> {
+    if let Some(remaining) = deadline.remaining()? {
+        limits.deadline = Instant::now().checked_add(remaining);
+    }
+    Ok(())
+}
+
+fn of_verifier_error(error: verify::VerifyError) -> Fault {
+    if error.is_exhaustion() {
+        Fault::limit(format!("the verifier stopped: {error}"))
+    } else {
+        Fault::rejected(format!("the verifier rejected the certificate: {error}"))
+    }
+}
+
+/// Print the basis of an accepted v3 certificate and what acceptance
+/// establishes.
+fn print_rational(
+    verified: &verify::VerifiedRationalGb,
+    names: &[String],
+    synthetic_names: bool,
+    args: VerifyArgs,
+    reporter: &progress::Reporter,
+) -> Result<(), Fault> {
+    let header = Header {
+        names,
+        domain: DomainClaim::Rationals,
+    };
+    let rendered: Vec<Rendered> = verified
+        .basis()
+        .iter()
+        .map(format::render_verified_rational)
+        .collect();
+    let out = OutputArgs {
+        out_format: args.out_format,
+        output: args.output,
+    };
+    reporter.phase("output");
+    write_system(&out, &header, &rendered)?;
+    let kind = if verified.is_affine() {
+        "affine input, verified through homogenization"
+    } else {
+        "homogeneous input"
+    };
+    let scope = if synthetic_names {
+        "The certificate does not say which system you meant: compare its input list with yours."
+    } else {
+        "The record states the same input list and basis as the certificate."
+    };
+    eprintln!(
+        "sylv: accepted a sylv-gb-cert-v3 certificate ({kind}, prime {}). \
+         The input list in the certificate and the basis generate the same ideal over Q, \
+         and the basis is its reduced Gröbner basis. {scope}",
+        verified.prime()
+    );
+    if synthetic_names {
+        eprintln!(
+            "sylv: the certificate carries no variable names, so the basis prints under the synthetic names x1 to x{}",
+            verified.nvars()
+        );
+    }
+    Ok(())
 }
 
 /// Read a certificate under its byte cap and command deadline.
@@ -1847,21 +2157,24 @@ fn write_rational_result(
     basis: &GroebnerBasis<Rationals>,
     command: &BasisCommand<'_>,
     equality: Option<&RationalEqualityCheck>,
+    certified: Option<&sylvester::CertifiedRationalBasis>,
+    announce: impl FnOnce() -> Result<(), Fault>,
 ) -> Result<(), Fault> {
     if command.out.out_format == Format::Json {
-        let equality_bytes = equality.map_or(0, equality_memory_estimate);
-        let construction_budget = result_budget(command, ideal, basis, equality_bytes)?;
-        let record = match equality {
-            Some(equality) => ResultEnvelope::from_checked_rational(equality, construction_budget),
-            None => ResultEnvelope::from_rational(ideal, basis, construction_budget),
-        }
-        .map_err(of_envelope)?;
+        let extra_bytes = equality.map_or(0, equality_memory_estimate)
+            + certified.map_or(0, |value| value.certificate().len());
+        let construction_budget = result_budget(command, ideal, basis, extra_bytes)?;
+        let record = rational_record(ideal, basis, equality, certified, construction_budget)?;
+        // The record constructor re-verifies the certificate. Nothing is
+        // announced or written before that succeeds.
+        announce()?;
         return write_result_json(
             command.out,
             &record,
-            result_budget(command, ideal, basis, equality_bytes)?,
+            result_budget(command, ideal, basis, extra_bytes)?,
         );
     }
+    announce()?;
     let rendered = render_all(basis);
     if equality.is_some() && command.out.out_format == Format::Text {
         let mut bytes = b"# equality_check: passed\n".to_vec();
@@ -1870,6 +2183,21 @@ fn write_rational_result(
         return write_output_bytes(command.out.output.as_deref(), &bytes);
     }
     write_system(command.out, command.header, &rendered)
+}
+
+fn rational_record(
+    ideal: &sylvester::Ideal<Rationals>,
+    basis: &GroebnerBasis<Rationals>,
+    equality: Option<&RationalEqualityCheck>,
+    certified: Option<&sylvester::CertifiedRationalBasis>,
+    budget: Budget,
+) -> Result<ResultEnvelope, Fault> {
+    match (certified, equality) {
+        (Some(certified), _) => ResultEnvelope::from_certified_rational(ideal, certified, budget),
+        (None, Some(equality)) => ResultEnvelope::from_checked_rational(equality, budget),
+        (None, None) => ResultEnvelope::from_rational(ideal, basis, budget),
+    }
+    .map_err(of_envelope)
 }
 
 fn equality_memory_estimate(check: &RationalEqualityCheck) -> usize {
@@ -1895,7 +2223,7 @@ fn result_budget<D: Domain>(
     budget_after_sources_with_held(
         command.deadline,
         &command.system.limits,
-        &[command.source],
+        &command.sources(),
         ideal_memory_estimate(ideal)
             .saturating_add(basis_memory_estimate(basis))
             .saturating_add(extra_held),
@@ -2211,6 +2539,49 @@ fn of_basis(error: BasisError) -> Fault {
     }
 }
 
+/// Map a rational certification failure.
+///
+/// `supplied` is true when the basis came from `--basis`.
+fn of_rational_certify(error: RationalCertifyError, supplied: bool) -> Fault {
+    let candidate = if supplied {
+        "the supplied basis"
+    } else {
+        "the computed basis"
+    };
+    match error {
+        RationalCertifyError::RingMismatch | RationalCertifyError::InputMismatch => {
+            Fault::internal(error.to_string())
+        }
+        RationalCertifyError::TooManyVariables
+        | RationalCertifyError::Driver(_)
+        | RationalCertifyError::Auxiliary(_)
+        | RationalCertifyError::VerifierExhausted(_)
+        | RationalCertifyError::DegreeLimit { .. }
+        | RationalCertifyError::ExponentLimit { .. }
+        | RationalCertifyError::Timeout
+        | RationalCertifyError::MemoryLimitExceeded => Fault::limit(error.to_string()),
+        RationalCertifyError::PrimeField(error) => of_certify(error),
+        RationalCertifyError::Inconclusive { primes } => Fault::inconclusive(format!(
+            "no tried prime confirmed {candidate} (tried {primes:?}). The result is inconclusive: \
+             it does not show that the basis is wrong, and it does not show that the basis is right. \
+             For an affine input, the divisibility check at each prime runs against the auxiliary \
+             basis H of the homogenized generators, so a wrong H also gives this result"
+        )),
+        RationalCertifyError::AuxiliaryRejected(error) => Fault::inconclusive(format!(
+            "the verifier rejected the auxiliary basis computed for the homogenized generators: {error}. \
+             The result is inconclusive: this does not show that {candidate} is wrong"
+        )),
+        RationalCertifyError::Rejected(error) => Fault::rejected(format!(
+            "the verifier rejected the certificate written for {candidate}: {error}. \
+             {candidate} is not the reduced Gröbner basis of the ideal of the input"
+        )),
+        RationalCertifyError::Defect(error) => Fault::internal(format!(
+            "the verifier rejected the certificate that sylvester wrote for {candidate}: {error}. \
+             This is a defect of sylvester and says nothing about {candidate}"
+        )),
+    }
+}
+
 fn of_certify(error: CertifyError) -> Fault {
     match error {
         CertifyError::Engine(_)
@@ -2220,5 +2591,48 @@ fn of_certify(error: CertifyError) -> Fault {
         CertifyError::Emitter(_) | CertifyError::InputMismatch | CertifyError::Rejected(_) => {
             Fault::internal(error.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_auxiliary_basis_exits_as_inconclusive() {
+        let error = RationalCertifyError::AuxiliaryRejected(
+            sylvester::verify::VerifyError::AuxiliaryMembershipRemainder { input: 0 },
+        );
+        let fault = of_rational_certify(error, true);
+        assert_eq!(fault.code, 6);
+        assert!(
+            fault.message.contains("auxiliary basis"),
+            "{}",
+            fault.message
+        );
+        assert!(
+            fault
+                .message
+                .contains("does not show that the supplied basis is wrong"),
+            "{}",
+            fault.message
+        );
+    }
+
+    #[test]
+    fn each_rejection_class_has_its_own_exit_code() {
+        use sylvester::verify::VerifyError;
+        let refuted = RationalCertifyError::Rejected(VerifyError::BasisMembership { basis: 0 });
+        assert_eq!(of_rational_certify(refuted, true).code, 1);
+        let defect = RationalCertifyError::Defect(VerifyError::Divisibility { basis: 0 });
+        let fault = of_rational_certify(defect, true);
+        assert_eq!(fault.code, 4);
+        assert!(
+            fault.message.contains("defect of sylvester"),
+            "{}",
+            fault.message
+        );
+        let inconclusive = RationalCertifyError::Inconclusive { primes: vec![7] };
+        assert_eq!(of_rational_certify(inconclusive, false).code, 6);
     }
 }

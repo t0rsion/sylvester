@@ -1,14 +1,15 @@
 //! The exact tests T1 and T2 of a lifted basis over `Q`.
 
 use crate::compute::{ComputeError, ComputeLimits, DEGREE_LIMIT, RunError};
-use crate::normal_form::{DivisionStop, normal_form};
+use crate::normal_form::{DivisionStop, leading_monomials, normal_form, pair_needs_reduction};
 use crate::poly::Polynomial;
 use crate::ring::Rationals;
 
 /// Report whether `candidate` passes T1 and T2 over `Q`.
 ///
 /// T1 reduces every generator modulo `candidate` and T2 reduces every
-/// S-polynomial of `candidate` modulo itself. Both remainders must be
+/// S-polynomial of `candidate` modulo itself, except for the pairs
+/// [`pair_needs_reduction`] skips. Both remainders must be
 /// zero. Together they say that `candidate` is the reduced Gröbner basis
 /// of an ideal that contains the ideal of `generators`. They do not say
 /// that the two ideals are equal: the basis `{1}` passes both.
@@ -52,10 +53,14 @@ fn pairs_reduce_to_zero(
     ops: &crate::ring::rational::RationalOps,
     limits: &ComputeLimits,
 ) -> Result<bool, RunError> {
+    let leads = leading_monomials(candidate);
     for left in 0..candidate.len() {
         for right in (left + 1)..candidate.len() {
             if let Some(stop) = limits.stop() {
                 return Err(stop);
+            }
+            if !pair_needs_reduction(&leads, left, right) {
+                continue;
             }
             let spoly = candidate[left]
                 .s_polynomial_checked(&candidate[right], ops)

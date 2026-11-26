@@ -5,9 +5,10 @@ rationals, available in Rust, Python, and the `sylv` command line tool.
 Compute a basis, reduce polynomials, obtain residue coordinates, and find
 minimal and characteristic polynomials of multiplication maps.
 
-Prime-field results can carry independently checked certificates of the
-basis and input ideal equality. Rational basis computation is heuristic.
-The quotient operations have library tests, not independent certificates.
+Prime-field and rational results can carry independently checked
+certificates of the basis and input ideal equality. Rational basis
+computation is a heuristic, and a certificate checks one result of it. The
+quotient operations have library tests, not independent certificates.
 
 ## Install
 
@@ -76,8 +77,10 @@ certificate bytes. That verifier shares no code with the engines.
 Over `Q`, one multimodular driver clears denominators, runs F4 or classic
 F5 modulo many 31-bit primes, combines the runs by the Chinese remainder
 theorem, and lifts the result to rational numbers. This path is a
-heuristic: no isolated verifier checks it, and there is no certified path
-over `Q`.
+heuristic: no isolated verifier checks the computation. Certification
+checks its result afterward. `Ideal::<Rationals>::certify_basis` and
+`groebner_basis_certified` write a `sylv-gb-cert-v3` certificate, and an
+isolated verifier must accept it before the call returns.
 
 The name is for James Joseph Sylvester, who coined the term "syzygy".
 
@@ -97,21 +100,33 @@ backend against a self-contained Buchberger oracle. Termination of the
 classic backend has a pen-and-paper proof by Dickson's lemma. No proof
 here is machine-checked.
 
-Over `Q`: heuristic, not certified, and not proven. `Ideal::<Rationals>::groebner_basis`
-returns a basis after a stopping rule observes that the lift stopped
-changing over further primes; `GroebnerBasis::lift` names what the rule
-established through `Established`. `Established::Unchanged`, the Rust
-default outcome, establishes nothing about the ideal: it says the reconstructed
-basis agreed with itself over the confirming primes. `Established::ContainsInput`
-adds two exact tests over `Q` and establishes that the returned basis is
-the reduced Gröbner basis of an ideal that contains the input ideal, not
-that it equals the input ideal, and the basis `{1}` passes both tests.
+Over `Q`: the driver that computes a basis is a heuristic and is not
+proven. `Ideal::<Rationals>::groebner_basis` returns a basis after a
+stopping rule observes that the lift stopped changing over further primes;
+`GroebnerBasis::lift` names what the rule established through
+`Established`. `Established::Unchanged`, the Rust default outcome,
+establishes nothing about the ideal: it says the reconstructed basis agreed
+with itself over the confirming primes, or that the cleared input was
+empty, which returns `Unchanged` at once. `Established::ContainsInput` adds
+two exact tests over `Q` and establishes that the returned basis is the
+reduced Gröbner basis of an ideal that contains the input ideal, not that
+it equals the input ideal, and the basis `{1}` passes both tests.
 `Ideal::check_basis_equality` provides a separate exact check, with origin
 cofactors and both ideal inclusions. It is intended for small inputs under
 an explicit budget. It does not change `Established` or produce an
-independent certificate. Section 4 of the
-[rational design](docs/rational-design.md) states why a per-prime certificate
-would not close the gap.
+independent certificate.
+
+A rational basis can be certified. `Ideal::<Rationals>::certify_basis`
+and `groebner_basis_certified` write a `sylv-gb-cert-v3` certificate and
+return a `CertifiedRationalBasis` only after an isolated verifier accepts
+it. An accepted certificate establishes that the input list in the
+certificate and the basis generate the same ideal over `Q`, and that the
+basis is the reduced Gröbner basis of that ideal. The verifier is trusted,
+unproven code. Certification covers the result, not the driver. A call can
+end `Inconclusive` or `AuxiliaryRejected`, which are not refutations, and
+`KNOWN_ISSUES.md` lists the limits. Section 4 of the
+[rational design](docs/rational-design.md) states the design reasoning, and
+[the v3 contract](docs/certificate-v3.md) states the certificate.
 
 The `sylvester` library and `sylvester-cli` binary are on crates.io. The
 Python distribution remains a release artifact and is not uploaded to PyPI.
@@ -156,15 +171,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", qbasis[0]);
     println!("{:?}", qbasis.lift().map(|lift| lift.established));
 
+    // Certification checks that result with an isolated verifier.
+    let certified = qideal.certify_basis(&qbasis, RationalOptions::new())?;
+    let verified = sylvester::verify::verify_rational(certified.certificate())?;
+    assert_eq!(verified.basis().len(), qbasis.len());
+
     Ok(())
 }
 ```
 
 `groebner_basis` returns the engine's unverified claim.
 `groebner_basis_with_report` returns the same basis next to a
-`ComputeReport`. `groebner_basis_certified`, defined on `Ideal<PrimeField>`
-alone, returns a basis only after an independent verifier accepts the
-certificate bytes the run wrote. `GroebnerBasis::normal_form`,
+`ComputeReport`. `groebner_basis_certified` returns a basis only after an
+independent verifier accepts the certificate bytes the run wrote. Over
+`F_p` it returns a `CertifiedGroebnerBasis`. Over `Q` it returns a
+`CertifiedRationalBasis`, and `certify_basis` does the same for a basis the
+caller holds. `GroebnerBasis::normal_form`,
 `GroebnerBasis::contains`, `GroebnerBasis::hilbert_series`, and
 `GroebnerBasis::krull_dimension` work in both domains, under a `Budget`.
 Each of them is about the ideal the basis generates. Over `Q` what
@@ -186,6 +208,9 @@ sylv gb system.syl --modulus 1073741827 --backend classic --threads 8
 sylv gb system.text --rationals --stop contains-input --extra-primes 3
 sylv certify system.ms --certificate system.cert
 sylv verify system.cert
+sylv certify --rationals --certificate x.cert system.sylq
+sylv verify x.cert
+sylv certify system.text --rationals --basis basis.text
 sylv normal-form --basis basis.text --poly "x^2*y - 1"
 sylv member --basis basis.text --poly-file f.text
 sylv hilbert system.ms
@@ -202,7 +227,7 @@ It reads `ms` (msolve's format), `syl` (the benchmark format, `.sylq` for
 a rational instance), `text` (the crate's own syntax), and `json`
 (a `sylv-result-v1` computation record). It resolves one ring per command
 over every file it reads. `crates/sylvester-cli/README.md`
-documents every subcommand, the ring resolution rules, and the six exit
+documents every subcommand, the ring resolution rules, and the seven exit
 codes.
 
 ## Python
@@ -241,6 +266,10 @@ ideal = ring.ideal([
 basis = ideal.groebner_basis()
 assert str(basis[0]) == "z^3 - 1"
 assert basis.lift()["established"] == "contains_input"
+
+certified = ideal.certify_basis(basis)
+verified = sylvester.verify_rational(certified.certificate)
+assert len(verified.basis) == len(basis)
 ```
 
 `crates/sylvester-py/README.md` documents the full surface and the error
@@ -287,25 +316,30 @@ residue back as a `u64`.
 
 ## Certificates
 
-The certificate format follows the backend, over `F_p` alone. The classic
+Over `F_p`, the certificate format follows the backend. The classic
 backend writes `sylv-gb-cert-v1`, canonical JSON built from the origin
 cofactors it tracks through reduction, specified in
 `docs/certificate-v1.md`. The F4 backend writes `sylv-gb-cert-v2`, a
 canonical binary trace of the operations the run performed, specified in
-`docs/certificate-v2.md`. There is no format option; the backend decides,
-and there is no certificate over `Q` in this release.
-`groebner_basis_certified` is a method of `Ideal<PrimeField>` alone, so
-calling it over `Q` is a compile error in Rust, a usage error (exit 2) in
-`sylv`, and a `ValueError` in Python.
+`docs/certificate-v2.md`. There is no format option; the backend decides.
+Over `Q`, certification writes `sylv-gb-cert-v3`, specified in
+`docs/certificate-v3.md`. It holds the rational input, the rational basis,
+and an embedded v2 certificate. Homogeneous input uses kind 0, and
+affine input uses kind 1 through homogenization.
 
-Both formats are checked by isolated verifiers that share no code with
-the engines. `verify::verify` (`sylv verify`, `sylvester.verify` in
-Python) dispatches on the certificate's first byte. Acceptance proves two
-facts over `F_p` under grevlex: the input and the returned basis generate
-the same ideal, and the basis is the reduced Gröbner basis of that ideal.
-Acceptance excludes a wrong answer. It does not make an engine correct:
-an engine can still hang, exhaust its budget, or write a certificate the
-verifier rejects.
+The formats are checked by isolated verifiers that share no code with the
+engines. `verify::verify` (`sylv verify`, `sylvester.verify` in Python)
+reads v1 and v2 bytes and dispatches on the first byte.
+`verify::verify_rational` reads v3 bytes, and `sylv verify` and
+`sylvester.verify_rational` read them too. Acceptance of a v1 or v2
+certificate proves two facts over `F_p` under grevlex: the input and the
+returned basis generate the same ideal, and the basis is the reduced
+Gröbner basis of that ideal. Acceptance of a v3 certificate proves the same
+two facts over `Q`, about the input list stored in the certificate, so
+compare that list with your own. Acceptance excludes a wrong answer. It
+does not make an engine correct: an engine can still hang, exhaust its
+budget, or write a certificate the verifier rejects. Over `Q`, a call can
+also end `Inconclusive`, which is not a refutation.
 
 `benchmarks/gb-comparison/REPORT.md` holds the current record: the
 protocol, the timings against Singular, msolve, Macaulay2, and
@@ -318,7 +352,8 @@ The record is regenerated at the release commit; read it rather than any
 number in this file.
 
 `verify::verify` checks stored v1 or v2 bytes. `verify::verify_with_limits`
-adds caller-supplied caps and a deadline.
+adds caller-supplied caps and a deadline. `verify::verify_rational` and
+`verify::verify_rational_with_limits` do the same for v3 bytes.
 
 Candidates for a later release, not commitments: general monomial orders,
 elimination orders, FGLM, and the radical.

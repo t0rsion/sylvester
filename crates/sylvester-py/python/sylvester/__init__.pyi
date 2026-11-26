@@ -27,15 +27,47 @@ class BasisError(SylvesterError, ValueError):
     left: int | None
     right: int | None
 
-class CertificateInvalid(SylvesterError, ValueError): ...
+class CertificateInvalid(SylvesterError, ValueError):
+    """The verifier rejected certificate bytes.
+
+    Over Q, `Ideal.certify_basis` raises it when the verifier rejects the
+    certificate written for the candidate on a finding that refutes it: the
+    candidate is not the reduced Gröbner basis of the ideal. A rejection
+    that only a defect of sylvester explains raises `InternalDefect`.
+    """
+
 class BudgetExhausted(SylvesterError, RuntimeError): ...
 class Timeout(BudgetExhausted): ...
 class MemoryLimitExceeded(BudgetExhausted): ...
 
 class LimitExceeded(SylvesterError, RuntimeError):
+    """The computation reached a limit of this release.
+
+    `Timeout` and `MemoryLimitExceeded` report exhaustion. This class
+    reports a limit: an exponent or degree width, a full monomial table, an
+    exhausted prime sequence, or a verifier cap. `limit` carries the bound
+    where the limit names one. A certificate cap stop also sets `cap`, the
+    name of the cap. The writer and the verifier both raise such a stop, so
+    `cap` does not say which one stopped. Both are None when the limit does
+    not name them.
+    """
+
     limit: int | None
+    cap: str | None
 
 class InternalDefect(SylvesterError, RuntimeError): ...
+
+class Inconclusive(SylvesterError, RuntimeError):
+    """The call could not confirm the candidate. This is not a refutation.
+
+    `reason` is "primes" when no tried prime confirmed the candidate, and
+    `primes` lists the primes the call tried, in order. `reason` is
+    "auxiliary" when the verifier rejected the auxiliary basis the call
+    computed for a kind 1 certificate, and `primes` is empty.
+    """
+
+    reason: Literal["primes", "auxiliary"]
+    primes: list[int]
 
 class PolynomialRing:
     @staticmethod
@@ -149,7 +181,46 @@ class Ideal:
         timeout: float | None = None,
         memory_limit: int | None = None,
         threads: int | None = None,
-    ) -> CertifiedGroebnerBasis: ...
+        stop: Stop | None = None,
+        extra_primes: int | None = None,
+    ) -> CertifiedGroebnerBasis | CertifiedRationalBasis:
+        """Compute and certify the reduced basis.
+
+        A prime-field ideal returns a `CertifiedGroebnerBasis` and a
+        rational ideal returns a `CertifiedRationalBasis` with a
+        `sylv-gb-cert-v3` certificate. Over Q the multimodular driver is a
+        heuristic, and the call certifies its output. `stop` and
+        `extra_primes` configure that driver and raise ValueError over a
+        prime field.
+        """
+    def certify_basis(
+        self,
+        basis: GroebnerBasis,
+        *,
+        backend: Backend | None = None,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+        threads: int | None = None,
+        stop: Stop | None = None,
+        extra_primes: int | None = None,
+    ) -> CertifiedRationalBasis:
+        """Certify that a rational candidate is the reduced basis.
+
+        The isolated verifier accepts a certificate that establishes the
+        generators and the candidate generate the same ideal of
+        Q[x_1, ..., x_n], and the candidate is the reduced Gröbner basis of
+        that ideal under grevlex. The call does not certify the engine that
+        produced the candidate. `Inconclusive` does not show the candidate
+        is wrong. For kind 1, the divisibility check at each prime runs
+        against the auxiliary basis of the homogenized generators, and
+        `Inconclusive` also reports a rejected auxiliary basis.
+        `CertificateInvalid` shows the candidate is not the reduced basis.
+        `InternalDefect` reports a rejection that only a defect of the
+        writer or the prime leg explains. `Timeout` and
+        `MemoryLimitExceeded` report exhaustion. `LimitExceeded` reports a
+        limit, including a verifier cap stop. Prime-field ideals raise
+        ValueError.
+        """
     def check_basis_equality(
         self,
         basis: GroebnerBasis,
@@ -253,6 +324,24 @@ class CertifiedGroebnerBasis:
     def basis(self) -> GroebnerBasis: ...
     @property
     def certificate(self) -> bytes: ...
+
+class CertifiedRationalBasis:
+    """A rational basis and the `sylv-gb-cert-v3` certificate the isolated
+    verifier accepted for it.
+
+    Acceptance establishes that the generators in the certificate and the
+    basis generate the same ideal of Q[x_1, ..., x_n], and that the basis
+    is the reduced Gröbner basis of that ideal under grevlex. The verifier
+    is the trust boundary.
+    """
+
+    @property
+    def basis(self) -> GroebnerBasis: ...
+    @property
+    def certificate(self) -> bytes: ...
+    @property
+    def is_affine(self) -> bool:
+        """True for a kind 1 certificate, False for kind 0 (homogeneous)."""
 
 class HilbertSeries:
     @property
@@ -406,6 +495,14 @@ class ResultEnvelope:
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> ResultEnvelope: ...
+    @staticmethod
+    def from_certified_rational(
+        ideal: Ideal,
+        certified: CertifiedRationalBasis,
+        *,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+    ) -> ResultEnvelope: ...
     def check_rational(
         self,
         *,
@@ -443,6 +540,15 @@ class ResultEnvelope:
         max_intermediate_bytes: int | None = None,
         max_live_bytes: int | None = None,
     ) -> VerifiedGroebnerBasis: ...
+    def verify_rational(
+        self,
+        *,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+        max_work_units: int | None = None,
+        max_intermediate_bytes: int | None = None,
+        max_live_bytes: int | None = None,
+    ) -> VerifiedRationalBasis: ...
 
 class RationalEqualityCheck:
     @property
@@ -473,3 +579,36 @@ def verify(
     max_intermediate_bytes: int | None = None,
     max_live_bytes: int | None = None,
 ) -> VerifiedGroebnerBasis: ...
+
+class VerifiedRationalBasis:
+    """A rational basis the isolated verifier accepted.
+
+    The certificate carries no variable names, so the polynomials print
+    under the synthetic names x1 .. xn.
+    """
+
+    @property
+    def prime(self) -> int: ...
+    @property
+    def nvars(self) -> int: ...
+    @property
+    def is_affine(self) -> bool: ...
+    @property
+    def input(self) -> list[Polynomial]: ...
+    @property
+    def basis(self) -> list[Polynomial]: ...
+
+def verify_rational(
+    data: bytes,
+    *,
+    timeout: float | None = None,
+    max_bytes: int | None = None,
+    max_work_units: int | None = None,
+    max_intermediate_bytes: int | None = None,
+    max_live_bytes: int | None = None,
+) -> VerifiedRationalBasis:
+    """Check `sylv-gb-cert-v3` bytes with the isolated verifier.
+
+    The input list is the one in the certificate, so the caller compares it
+    with its own list. Exhaustion says nothing about the certificate.
+    """

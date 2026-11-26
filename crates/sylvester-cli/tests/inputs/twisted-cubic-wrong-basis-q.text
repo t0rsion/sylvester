@@ -1,0 +1,5 @@
+# vars: x, y, z, w
+# coefficients: rationals
+y^2
+y*z
+z^2

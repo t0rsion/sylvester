@@ -83,8 +83,9 @@ and `minimal_polynomial` take the residue class represented by a polynomial.
 
 ## Rational computations carry a caveat
 
-The rational driver is multimodular and heuristic. It has no certificate
-path. A `contains_input` lift record establishes that the returned basis is
+The rational driver is multimodular and heuristic. Its result carries no
+certificate unless you certify it with `certify_basis` or
+`groebner_basis_certified`. A `contains_input` lift record establishes that the returned basis is
 the reduced Gröbner basis of an ideal containing the input ideal. It does not
 establish equality with the input ideal.
 

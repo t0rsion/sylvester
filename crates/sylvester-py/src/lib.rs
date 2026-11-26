@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use num_bigint::{BigInt, Sign};
+use num_bigint::{BigInt, BigUint, Sign};
 use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
 use pyo3::exceptions::{PyException, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
@@ -35,12 +35,12 @@ use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyTuple, PyType}
 use sylvester::verify::{self, VerifyError};
 use sylvester::{
     ArithmeticError, Backend, BasisError, Budget, CancellationToken, CertifiedGroebnerBasis,
-    CertifyError, ClaimedProvenance, Coefficient, ComputeError, ComputeOptions, ComputeReport,
-    EnvelopeDomain, EnvelopeError, EqualityCheckError, Established, ExpressionError,
-    FiniteQuotient, GroebnerBasis, HilbertError, HilbertSeries, Ideal, ModularLift,
-    MultiplicationMatrix, NormalFormError, ParseError, Polynomial, PolynomialRing, PrimeField,
-    QuotientError, RationalEqualityCheck, RationalOptions, RationalStop, Rationals, ResultEnvelope,
-    RingError, UnivariatePolynomial,
+    CertifiedRationalBasis, CertifyError, ClaimedProvenance, Coefficient, ComputeError,
+    ComputeOptions, ComputeReport, EnvelopeDomain, EnvelopeError, EqualityCheckError, Established,
+    ExpressionError, FiniteQuotient, GroebnerBasis, HilbertError, HilbertSeries, Ideal,
+    ModularLift, MultiplicationMatrix, NormalFormError, ParseError, Polynomial, PolynomialRing,
+    PrimeField, QuotientError, RationalCertifyError, RationalEqualityCheck, RationalOptions,
+    RationalStop, Rationals, ResultEnvelope, RingError, UnivariatePolynomial,
 };
 
 /// The largest exponent one variable holds, which is what the engines pack.
@@ -64,6 +64,7 @@ const _: () = {
     assert_send_sync::<GroebnerBasis<PrimeField>>();
     assert_send_sync::<GroebnerBasis<Rationals>>();
     assert_send_sync::<CertifiedGroebnerBasis>();
+    assert_send_sync::<CertifiedRationalBasis>();
 };
 
 /// The exception classes of the package, built once at module import.
@@ -84,6 +85,7 @@ struct Exceptions {
     memory_limit: Py<PyType>,
     limit_exceeded: Py<PyType>,
     internal_defect: Py<PyType>,
+    inconclusive: Py<PyType>,
 }
 
 struct LeafExceptions {
@@ -95,6 +97,7 @@ struct LeafExceptions {
     memory_limit: Py<PyType>,
     limit_exceeded: Py<PyType>,
     internal_defect: Py<PyType>,
+    inconclusive: Py<PyType>,
 }
 
 static EXCEPTIONS: GILOnceCell<Exceptions> = GILOnceCell::new();
@@ -115,6 +118,15 @@ fn new_exception<'py>(
     let bases = PyTuple::new(py, bases)?;
     let class = py.get_type::<PyType>().call1((name, bases, namespace))?;
     Ok(class.downcast_into::<PyType>()?.unbind())
+}
+
+/// Give each named attribute a class-level default of None, so a raise that
+/// does not set it reads None and not an AttributeError.
+fn default_none(py: Python<'_>, class: &Py<PyType>, names: &[&str]) -> PyResult<()> {
+    for name in names {
+        class.bind(py).setattr(*name, py.None())?;
+    }
+    Ok(())
 }
 
 fn build_exceptions(py: Python<'_>) -> PyResult<Exceptions> {
@@ -147,6 +159,7 @@ fn build_exceptions(py: Python<'_>) -> PyResult<Exceptions> {
         memory_limit: leaves.memory_limit,
         limit_exceeded: leaves.limit_exceeded,
         internal_defect: leaves.internal_defect,
+        inconclusive: leaves.inconclusive,
         base,
         budget_exhausted,
     })
@@ -158,8 +171,35 @@ fn build_leaf_exceptions(
     budget: &Bound<'_, PyType>,
     runtime_error: &Bound<'_, PyType>,
 ) -> PyResult<LeafExceptions> {
+    let input = build_input_exceptions(py, base)?;
+    let exhaustion = build_exhaustion_exceptions(py, budget)?;
+    let report = build_report_exceptions(py, base, runtime_error)?;
+    let leaves = LeafExceptions {
+        ring: input.ring,
+        parse: input.parse,
+        basis: input.basis,
+        certificate_invalid: input.certificate_invalid,
+        timeout: exhaustion.0,
+        memory_limit: exhaustion.1,
+        limit_exceeded: report.limit_exceeded,
+        internal_defect: report.internal_defect,
+        inconclusive: report.inconclusive,
+    };
+    default_none(py, &leaves.limit_exceeded, &["limit", "cap"])?;
+    Ok(leaves)
+}
+
+struct InputExceptions {
+    ring: Py<PyType>,
+    parse: Py<PyType>,
+    basis: Py<PyType>,
+    certificate_invalid: Py<PyType>,
+}
+
+/// The classes that are also `ValueError`.
+fn build_input_exceptions(py: Python<'_>, base: &Bound<'_, PyType>) -> PyResult<InputExceptions> {
     let value_error = py.get_type::<PyValueError>();
-    Ok(LeafExceptions {
+    Ok(InputExceptions {
         ring: new_exception(
             py,
             "RingError",
@@ -190,36 +230,83 @@ fn build_leaf_exceptions(
             &[base, &value_error],
             "The verifier rejected the certificate bytes. The bytes are \
              untrusted input, so this is a ValueError and says nothing \
-             about the engines.",
+             about the engines. Over Q, `Ideal.certify_basis` raises it \
+             when the verifier rejects the certificate written for the \
+             candidate on a finding that refutes it: the candidate is not \
+             the reduced Gröbner basis of the ideal. A rejection that only \
+             a defect of sylvester explains raises `InternalDefect`.",
         )?,
-        timeout: new_exception(
+    })
+}
+
+/// `Timeout` and `MemoryLimitExceeded`, in that order.
+fn build_exhaustion_exceptions(
+    py: Python<'_>,
+    budget: &Bound<'_, PyType>,
+) -> PyResult<(Py<PyType>, Py<PyType>)> {
+    Ok((
+        new_exception(
             py,
             "Timeout",
             &[budget],
             "The deadline passed before the computation finished.",
         )?,
-        memory_limit: new_exception(
+        new_exception(
             py,
             "MemoryLimitExceeded",
             &[budget],
             "The live data of the computation passed the memory limit.",
         )?,
+    ))
+}
+
+struct ReportExceptions {
+    limit_exceeded: Py<PyType>,
+    internal_defect: Py<PyType>,
+    inconclusive: Py<PyType>,
+}
+
+/// The classes that are also `RuntimeError` and not budget exhaustion.
+fn build_report_exceptions(
+    py: Python<'_>,
+    base: &Bound<'_, PyType>,
+    runtime_error: &Bound<'_, PyType>,
+) -> PyResult<ReportExceptions> {
+    Ok(ReportExceptions {
         limit_exceeded: new_exception(
             py,
             "LimitExceeded",
             &[base, runtime_error],
             "The computation reached a structural limit of this release: a \
              degree or an exponent past the width of one exponent, a full \
-             monomial table, an exhausted prime sequence, or a certificate \
-             cap. `limit` carries the bound where the limit names one.",
+             monomial table, an exhausted prime sequence, or a verifier cap. \
+             `limit` carries the bound where the limit names one. A certificate \
+             cap stop also sets `cap`, the name of the cap. The writer and \
+             the verifier both raise such a stop, so `cap` does not say \
+             which one stopped. `Timeout` and \
+             `MemoryLimitExceeded` report exhaustion. `LimitExceeded` \
+             reports a limit.",
         )?,
         internal_defect: new_exception(
             py,
             "InternalDefect",
             &[base, runtime_error],
             "The crate contradicted itself: it wrote a certificate its own \
-             verifier rejected, or the emitter reported a fault. This is a \
-             defect in sylvester, never bad input.",
+             verifier rejected on a finding that no candidate explains, or \
+             the emitter reported a fault. This is a defect in sylvester, \
+             never bad input.",
+        )?,
+        inconclusive: new_exception(
+            py,
+            "Inconclusive",
+            &[base, runtime_error],
+            "Certification over Q could not confirm the candidate. This is \
+             not a refutation: the basis can be correct. `reason` is \
+             `\"primes\"` when no tried prime confirmed the candidate, and \
+             `primes` lists the primes the call tried. `reason` is \
+             `\"auxiliary\"` when the verifier rejected the auxiliary basis \
+             the call computed for a kind 1 certificate, and `primes` is \
+             empty.",
         )?,
     })
 }
@@ -434,14 +521,64 @@ fn of_certify(py: Python<'_>, error: CertifyError) -> PyErr {
     match error {
         CertifyError::Engine(inner) | CertifyError::WriterExhausted(inner) => of_compute(py, inner),
         CertifyError::VerifierExhausted(inner) => of_exhausted_verifier(py, inner),
-        CertifyError::CapExceeded { limit, .. } => {
+        CertifyError::CapExceeded { cap, limit } => {
             raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
+                value.setattr("limit", limit)?;
+                value.setattr("cap", cap.to_string())
             })
         }
         CertifyError::Emitter(_) | CertifyError::InputMismatch | CertifyError::Rejected(_) => {
             raise(py, &classes.internal_defect, message)
         }
+    }
+}
+
+/// Map a failure of certification over `Q`.
+///
+/// Exhaustion is `Timeout` or `MemoryLimitExceeded`. A limit report is
+/// `LimitExceeded`, including a verifier cap stop. A rejection that refutes
+/// the candidate is `CertificateInvalid`, an unconfirmed candidate is
+/// `Inconclusive` with reason `"primes"`, a rejection of the computed
+/// auxiliary basis is `Inconclusive` with reason `"auxiliary"`, and a
+/// defect of the writer or the prime leg is `InternalDefect`.
+fn of_rational_certify(py: Python<'_>, error: RationalCertifyError) -> PyErr {
+    let classes = exceptions(py);
+    let message = error.to_string();
+    match error {
+        RationalCertifyError::RingMismatch => raise(py, &classes.ring, message),
+        RationalCertifyError::TooManyVariables => {
+            raise_with(py, &classes.limit_exceeded, message, |value| {
+                value.setattr("limit", 256)
+            })
+        }
+        RationalCertifyError::Driver(inner) | RationalCertifyError::Auxiliary(inner) => {
+            of_compute(py, inner)
+        }
+        RationalCertifyError::Inconclusive { primes } => {
+            raise_with(py, &classes.inconclusive, message, |value| {
+                value.setattr("reason", "primes")?;
+                value.setattr("primes", primes)
+            })
+        }
+        RationalCertifyError::AuxiliaryRejected(_) => {
+            raise_with(py, &classes.inconclusive, message, |value| {
+                value.setattr("reason", "auxiliary")?;
+                value.setattr("primes", Vec::<u64>::new())
+            })
+        }
+        RationalCertifyError::PrimeField(inner) => of_certify(py, inner),
+        RationalCertifyError::Rejected(_) => raise(py, &classes.certificate_invalid, message),
+        RationalCertifyError::Defect(_) => raise(py, &classes.internal_defect, message),
+        RationalCertifyError::VerifierExhausted(inner) => of_exhausted_verifier(py, inner),
+        RationalCertifyError::InputMismatch => raise(py, &classes.internal_defect, message),
+        RationalCertifyError::DegreeLimit { limit }
+        | RationalCertifyError::ExponentLimit { limit } => {
+            raise_with(py, &classes.limit_exceeded, message, |value| {
+                value.setattr("limit", limit)
+            })
+        }
+        RationalCertifyError::Timeout => raise(py, &classes.timeout, message),
+        RationalCertifyError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
     }
 }
 
@@ -452,9 +589,10 @@ fn of_exhausted_verifier(py: Python<'_>, error: VerifyError) -> PyErr {
     let message = error.to_string();
     match error {
         VerifyError::DeadlineExceeded => raise(py, &classes.timeout, message),
-        VerifyError::CapExceeded { limit, .. } => {
+        VerifyError::CapExceeded { cap, limit } => {
             raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
+                value.setattr("limit", limit)?;
+                value.setattr("cap", cap.to_string())
             })
         }
         _ => raise(py, &classes.internal_defect, message),
@@ -1153,8 +1291,8 @@ impl PyRing {
     /// The ring `Q[variables]`.
     ///
     /// The name rules and the variable cap are the ones `prime_field`
-    /// applies. A rational ring has no certified path:
-    /// `Ideal.groebner_basis_certified` raises ValueError on one.
+    /// applies. `Ideal.groebner_basis_certified` and `Ideal.certify_basis`
+    /// certify over `Q` with a `sylv-gb-cert-v3` certificate.
     #[staticmethod]
     #[pyo3(text_signature = "(variables)")]
     fn rationals(py: Python<'_>, variables: Vec<String>) -> PyResult<Self> {
@@ -1699,7 +1837,8 @@ impl PyIdeal {
     /// `groebner_basis_certified` for a basis an independent verifier
     /// accepted. Over `Q` the value is the result of a heuristic modular
     /// computation, and `GroebnerBasis.lift` says what its stopping rule
-    /// observed.
+    /// observed. `groebner_basis_certified` and `certify_basis` add a
+    /// certificate.
     #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
     #[pyo3(
         text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
@@ -1798,16 +1937,23 @@ impl PyIdeal {
     /// The reduced Gröbner basis and the certificate an independent
     /// verifier accepted.
     ///
-    /// The value exists only after the verifier accepts the bytes, and the
-    /// basis is decoded from them. The certificate format follows the
-    /// backend: the classic backend writes `sylv-gb-cert-v1` and F4, the
-    /// default, writes `sylv-gb-cert-v2`.
+    /// Over a prime field the value is a `CertifiedGroebnerBasis`. The
+    /// certificate format follows the backend: the classic backend writes
+    /// `sylv-gb-cert-v1` and F4, the default, writes `sylv-gb-cert-v2`.
     ///
-    /// There is no certified path over `Q`, so a rational ideal raises
-    /// ValueError.
-    #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None))]
+    /// Over `Q` the value is a `CertifiedRationalBasis` with a
+    /// `sylv-gb-cert-v3` certificate. The multimodular driver is a
+    /// heuristic, and the call certifies its output. A basis the driver got
+    /// wrong is an exception and never a returned value. `stop` and
+    /// `extra_primes` configure the driver and raise ValueError on a
+    /// prime-field ideal.
+    ///
+    /// The value exists only after the verifier accepts the bytes, and the
+    /// basis is decoded from them. The `timeout`, `memory_limit`, and
+    /// signal cancellation cover the whole call.
+    #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
     #[pyo3(
-        text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None)"
+        text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
     )]
     fn groebner_basis_certified(
         slf: &Bound<'_, Self>,
@@ -1815,33 +1961,111 @@ impl PyIdeal {
         timeout: Option<f64>,
         memory_limit: Option<usize>,
         threads: Option<usize>,
-    ) -> PyResult<PyCertified> {
+        stop: Option<&str>,
+        extra_primes: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        let cancellation = CancellationToken::new();
         match &slf.get().inner {
             AnyIdeal::Prime(ideal) => {
-                let cancellation = CancellationToken::new();
                 let options = compute_options(
                     backend,
                     timeout,
                     memory_limit,
                     threads,
-                    None,
-                    None,
+                    stop,
+                    extra_primes,
                     Some(&cancellation),
                 )?;
-                let certified = run_with_signals(
-                    py,
-                    || cancellation.cancel(),
-                    move || ideal.groebner_basis_certified(options),
-                )?
-                .map_err(|e| of_certify(py, e))?;
-                Ok(PyCertified { inner: certified })
+                certify_prime(py, ideal, options, &cancellation)
             }
-            AnyIdeal::Rational(_) => Err(PyValueError::new_err(
-                "the rational numbers have no certified path: the lift is outside every certificate"
-                    .to_string(),
-            )),
+            AnyIdeal::Rational(ideal) => {
+                let options = rational_options(
+                    backend,
+                    timeout,
+                    memory_limit,
+                    threads,
+                    stop,
+                    extra_primes,
+                    Some(&cancellation),
+                )?;
+                certify_rational(py, ideal, options, &cancellation)
+            }
         }
+    }
+
+    /// Certify that a rational candidate is the reduced Gröbner basis of
+    /// the ideal.
+    ///
+    /// The call writes a `sylv-gb-cert-v3` certificate for the candidate
+    /// and runs the isolated verifier on it. Acceptance establishes that
+    /// the generators and the candidate generate the same ideal of
+    /// `Q[x_1, ..., x_n]`, and that the candidate is the reduced Gröbner
+    /// basis of that ideal under grevlex. The certificate has kind 0
+    /// (`is_affine` is False) when every generator and every candidate
+    /// element is homogeneous, and kind 1 otherwise.
+    ///
+    /// The call certifies one candidate and does not certify the engine
+    /// that produced it. `Inconclusive` has `reason` `"primes"` when no tried
+    /// prime confirmed the candidate. For kind 1, the divisibility check at
+    /// each prime runs against the auxiliary basis `H` of the homogenized
+    /// generators, so a wrong `H` also gives `"primes"` and a wrong
+    /// candidate does not. `Inconclusive` has `reason` `"auxiliary"` (and an
+    /// empty `primes`) when the verifier rejected `H`. It does not show that
+    /// the candidate is wrong.
+    /// `CertificateInvalid` says the verifier rejected the certificate
+    /// written for the candidate on a finding that refutes it: the
+    /// candidate is not the reduced Gröbner basis of the ideal. A rejection
+    /// that only a defect of the writer or the prime leg explains raises
+    /// `InternalDefect`. Exhaustion raises `Timeout` or
+    /// `MemoryLimitExceeded`. A limit report, including a verifier cap
+    /// stop, raises `LimitExceeded`, which sets `cap` for a cap stop.
+    /// These say nothing about the candidate.
+    ///
+    /// The method exists over `Q` only. A prime-field ideal raises
+    /// ValueError, and `groebner_basis_certified` covers that domain.
+    #[pyo3(signature = (basis, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
+    #[pyo3(
+        text_signature = "($self, basis, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn certify_basis(
+        &self,
+        py: Python<'_>,
+        basis: &PyBasis,
+        backend: Option<&str>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+        threads: Option<usize>,
+        stop: Option<&str>,
+        extra_primes: Option<usize>,
+    ) -> PyResult<PyCertifiedRational> {
+        let (ideal, basis) = match (&self.inner, &basis.inner) {
+            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => (ideal, basis),
+            (AnyIdeal::Rational(_), _) => return Err(foreign_argument(py)),
+            (AnyIdeal::Prime(_), _) => {
+                return Err(PyValueError::new_err(
+                    "certify_basis is available over the rational numbers only",
+                ));
+            }
+        };
+        let cancellation = CancellationToken::new();
+        let options = rational_options(
+            backend,
+            timeout,
+            memory_limit,
+            threads,
+            stop,
+            extra_primes,
+            Some(&cancellation),
+        )?;
+        let certified = run_with_signals(
+            py,
+            || cancellation.cancel(),
+            move || ideal.certify_basis(basis, options),
+        )?
+        .map_err(|e| of_rational_certify(py, e))?;
+        Ok(PyCertifiedRational { inner: certified })
     }
 
     /// Check exact equality between a rational input ideal and a candidate.
@@ -1926,6 +2150,40 @@ fn compute_prime_basis_with_report(
     )?
     .map_err(|error| of_compute(py, error))?;
     Ok((AnyBasis::Prime(basis), PyComputeReport { inner: report }))
+}
+
+fn certify_prime(
+    py: Python<'_>,
+    ideal: &Ideal<PrimeField>,
+    options: ComputeOptions,
+    cancellation: &CancellationToken,
+) -> PyResult<Py<PyAny>> {
+    let certified = run_with_signals(
+        py,
+        || cancellation.cancel(),
+        move || ideal.groebner_basis_certified(options),
+    )?
+    .map_err(|e| of_certify(py, e))?;
+    Ok(Bound::new(py, PyCertified { inner: certified })?
+        .into_any()
+        .unbind())
+}
+
+fn certify_rational(
+    py: Python<'_>,
+    ideal: &Ideal<Rationals>,
+    options: RationalOptions,
+    cancellation: &CancellationToken,
+) -> PyResult<Py<PyAny>> {
+    let certified = run_with_signals(
+        py,
+        || cancellation.cancel(),
+        move || ideal.groebner_basis_certified(options),
+    )?
+    .map_err(|e| of_rational_certify(py, e))?;
+    Ok(Bound::new(py, PyCertifiedRational { inner: certified })?
+        .into_any()
+        .unbind())
 }
 
 fn compute_rational_basis_with_report(
@@ -3027,7 +3285,42 @@ impl PyResultEnvelope {
             }
             AnyIdeal::Rational(_) => {
                 return Err(PyValueError::new_err(
-                    "the rational numbers have no certified path".to_string(),
+                    "a rational ideal takes from_certified_rational".to_string(),
+                ));
+            }
+        };
+        Ok(PyResultEnvelope { inner })
+    }
+
+    /// Record a certified rational basis after matching its certificate.
+    ///
+    /// The `sylv-gb-cert-v3` bytes are verified again to bind their input
+    /// and basis to the record, and the record claims `"certified"`.
+    #[staticmethod]
+    #[pyo3(signature = (ideal, certified, *, timeout=None, memory_limit=None))]
+    #[pyo3(text_signature = "(ideal, certified, *, timeout=None, memory_limit=None)")]
+    fn from_certified_rational(
+        py: Python<'_>,
+        ideal: &PyIdeal,
+        certified: &PyCertifiedRational,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<Self> {
+        let cancellation = CancellationToken::new();
+        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
+        let inner = match &ideal.inner {
+            AnyIdeal::Rational(ideal) => {
+                let certified = &certified.inner;
+                run_with_signals(
+                    py,
+                    || cancellation.cancel(),
+                    move || ResultEnvelope::from_certified_rational(ideal, certified, budget),
+                )?
+                .map_err(|error| of_envelope(py, error))?
+            }
+            AnyIdeal::Prime(_) => {
+                return Err(PyValueError::new_err(
+                    "a prime-field ideal takes from_certified".to_string(),
                 ));
             }
         };
@@ -3215,6 +3508,45 @@ impl PyResultEnvelope {
         verified_to_python(py, verified)
     }
 
+    /// Verify and match the stored `sylv-gb-cert-v3` certificate.
+    ///
+    /// The saved provenance claim has no effect. Acceptance establishes the
+    /// v3 statement for the certificate's own input list, and the match
+    /// shows that the record's input and basis are those lists. The
+    /// keywords are those of `verify_prime`.
+    #[pyo3(signature = (*, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
+    #[pyo3(
+        text_signature = "($self, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
+    )]
+    fn verify_rational(
+        &self,
+        py: Python<'_>,
+        timeout: Option<f64>,
+        max_bytes: Option<usize>,
+        max_work_units: Option<u64>,
+        max_intermediate_bytes: Option<usize>,
+        max_live_bytes: Option<usize>,
+    ) -> PyResult<PyVerifiedRational> {
+        let mut caps = verification_limits(
+            None,
+            max_bytes,
+            max_work_units,
+            max_intermediate_bytes,
+            max_live_bytes,
+        )?;
+        let cancellation = CancellationToken::new();
+        caps.cancellation = Some(cancellation.shared_flag());
+        let budget = cancellable_budget(timeout, None, &cancellation)?;
+        let record = &self.inner;
+        let verified = run_with_signals(
+            py,
+            || cancellation.cancel(),
+            move || record.verify_rational(&caps, budget),
+        )?
+        .map_err(|error| of_envelope(py, error))?;
+        verified_rational_to_python(py, verified)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "ResultEnvelope(domain={:?}, {} input, {} basis)",
@@ -3261,6 +3593,64 @@ impl PyCertified {
             "CertifiedGroebnerBasis({} polynomials, {} certificate bytes)",
             self.inner.basis().len(),
             self.inner.certificate().len()
+        )
+    }
+}
+
+/// A rational basis and the `sylv-gb-cert-v3` certificate the isolated
+/// verifier accepted for it.
+///
+/// Acceptance establishes that the generators in the certificate and the
+/// basis generate the same ideal of `Q[x_1, ..., x_n]`, and that the basis
+/// is the reduced Gröbner basis of that ideal under grevlex. The call that
+/// returned the value compared the certificate's generators and basis with
+/// its own lists, term by term. The trust boundary is the verifier, which
+/// is trusted, unproven code.
+#[pyclass(frozen, name = "CertifiedRationalBasis", module = "sylvester")]
+struct PyCertifiedRational {
+    inner: CertifiedRationalBasis,
+}
+
+#[pymethods]
+impl PyCertifiedRational {
+    /// The basis the verifier accepted, decoded from the certificate.
+    ///
+    /// The lift record of a computed basis is kept as the driver produced
+    /// it. It is a heuristic's record, and the certificate establishes the
+    /// claim.
+    #[getter]
+    fn basis(&self) -> PyBasis {
+        PyBasis {
+            inner: AnyBasis::Rational(self.inner.basis().clone()),
+        }
+    }
+
+    /// The certificate bytes, which `sylvester.verify_rational` reads back.
+    #[getter]
+    fn certificate<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.inner.certificate())
+    }
+
+    /// True for a kind 1 certificate, False for kind 0.
+    ///
+    /// Kind 0 covers homogeneous generators and a homogeneous basis. Kind 1
+    /// covers every other input and certifies through an auxiliary basis of
+    /// the homogenized generators.
+    #[getter]
+    fn is_affine(&self) -> bool {
+        self.inner.is_affine()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CertifiedRationalBasis({} polynomials, {} certificate bytes, affine={})",
+            self.inner.basis().len(),
+            self.inner.certificate().len(),
+            if self.inner.is_affine() {
+                "True"
+            } else {
+                "False"
+            }
         )
     }
 }
@@ -3502,6 +3892,74 @@ impl PyVerified {
     }
 }
 
+/// A rational basis an isolated verifier accepted, with the input it was
+/// checked against.
+///
+/// The certificate carries variable positions and no names, so the
+/// polynomials print under the synthetic names `x1 .. xn`.
+#[pyclass(frozen, name = "VerifiedRationalBasis", module = "sylvester")]
+struct PyVerifiedRational {
+    prime: u64,
+    nvars: usize,
+    affine: bool,
+    input: Vec<Polynomial<Rationals>>,
+    basis: Vec<Polynomial<Rationals>>,
+}
+
+#[pymethods]
+impl PyVerifiedRational {
+    /// The prime of the certificate's prime section. The verifier proved it
+    /// prime.
+    #[getter]
+    fn prime(&self) -> u64 {
+        self.prime
+    }
+
+    /// The number of variables of the ring of the input.
+    #[getter]
+    fn nvars(&self) -> usize {
+        self.nvars
+    }
+
+    /// True for a kind 1 certificate, False for kind 0.
+    #[getter]
+    fn is_affine(&self) -> bool {
+        self.affine
+    }
+
+    /// The input polynomials, in certificate order.
+    #[getter]
+    fn input(&self) -> Vec<PyPolynomial> {
+        self.input
+            .iter()
+            .map(|f| PyPolynomial {
+                inner: AnyPolynomial::Rational(f.clone()),
+            })
+            .collect()
+    }
+
+    /// The reduced basis, sorted strictly descending by leading monomial.
+    #[getter]
+    fn basis(&self) -> Vec<PyPolynomial> {
+        self.basis
+            .iter()
+            .map(|f| PyPolynomial {
+                inner: AnyPolynomial::Rational(f.clone()),
+            })
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "VerifiedRationalBasis(prime={}, nvars={}, affine={}, {} polynomials)",
+            self.prime,
+            self.nvars,
+            if self.affine { "True" } else { "False" },
+            self.basis.len()
+        )
+    }
+}
+
 /// Build verifier limits from Python keyword values.
 fn verification_limits(
     timeout: Option<f64>,
@@ -3540,7 +3998,10 @@ fn certificate_bytes(
             py,
             &exceptions(py).limit_exceeded,
             format!("the certificate is larger than the {max_bytes}-byte cap"),
-            |value| value.setattr("limit", max_bytes),
+            |value| {
+                value.setattr("limit", max_bytes)?;
+                value.setattr("cap", verify::Cap::Bytes.to_string())
+            },
         ));
     }
     let bytes = data.extract::<Vec<u8>>()?;
@@ -3549,7 +4010,10 @@ fn certificate_bytes(
             py,
             &exceptions(py).limit_exceeded,
             format!("the certificate is larger than the {max_bytes}-byte cap"),
-            |value| value.setattr("limit", max_bytes),
+            |value| {
+                value.setattr("limit", max_bytes)?;
+                value.setattr("cap", verify::Cap::Bytes.to_string())
+            },
         ));
     }
     Ok(bytes)
@@ -3634,6 +4098,69 @@ fn verified_to_python(py: Python<'_>, verified: verify::VerifiedGb) -> PyResult<
     })
 }
 
+fn verified_rational_to_python(
+    py: Python<'_>,
+    verified: verify::VerifiedRationalGb,
+) -> PyResult<PyVerifiedRational> {
+    let names: Vec<String> = (1..=verified.nvars())
+        .map(|index| format!("x{index}"))
+        .collect();
+    let ring = PolynomialRing::rationals(names).map_err(|e| of_ring(py, e))?;
+    let read = |polynomials: &[verify::RationalPoly]| -> PyResult<Vec<Polynomial<Rationals>>> {
+        polynomials
+            .iter()
+            .map(|f| {
+                let terms = f
+                    .terms()
+                    .iter()
+                    .map(|term| {
+                        let exps = term
+                            .mono()
+                            .exps()
+                            .iter()
+                            .map(|&exp| u16::try_from(exp))
+                            .collect::<Result<Vec<u16>, _>>()
+                            .map_err(|_| {
+                                raise(
+                                    py,
+                                    &exceptions(py).limit_exceeded,
+                                    format!(
+                                        "the certificate holds an exponent above {MAX_EXPONENT}"
+                                    ),
+                                )
+                            })?;
+                        let coeff = term.coeff();
+                        let sign = if coeff.is_negative() {
+                            Sign::Minus
+                        } else {
+                            Sign::Plus
+                        };
+                        // The verifier enforces a positive denominator and lowest terms.
+                        let numerator = BigInt::from_biguint(
+                            sign,
+                            BigUint::from_bytes_le(coeff.numerator_le_bytes()),
+                        );
+                        let denominator =
+                            BigInt::from(BigUint::from_bytes_le(coeff.denominator_le_bytes()));
+                        Ok((
+                            Coefficient::Rational(BigRational::new_raw(numerator, denominator)),
+                            exps,
+                        ))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                ring.polynomial(terms).map_err(|e| of_ring(py, e))
+            })
+            .collect()
+    };
+    Ok(PyVerifiedRational {
+        prime: verified.prime(),
+        nvars: verified.nvars(),
+        affine: verified.is_affine(),
+        input: read(verified.input())?,
+        basis: read(verified.basis())?,
+    })
+}
+
 /// Check certificate bytes with the independent verifier.
 ///
 /// `timeout` is seconds. The other keywords replace the matching default
@@ -3671,6 +4198,48 @@ fn verify_certificate(
     verified_to_python(py, verified)
 }
 
+/// Check `sylv-gb-cert-v3` bytes with the isolated verifier.
+///
+/// Acceptance establishes that the input list in the bytes and the basis
+/// generate the same ideal of the rational polynomial ring, and that the
+/// basis is the reduced Gröbner basis of that ideal under grevlex. The
+/// input list is the one in the certificate, so the caller compares it
+/// with its own list. `timeout` is seconds. The other keywords replace the
+/// matching default resource caps. Exhaustion says nothing about the
+/// certificate. `sylvester.verify` does not read v3 bytes.
+#[pyfunction(name = "verify_rational")]
+#[pyo3(signature = (data, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
+#[pyo3(
+    text_signature = "(data, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
+)]
+fn verify_rational_certificate(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    timeout: Option<f64>,
+    max_bytes: Option<usize>,
+    max_work_units: Option<u64>,
+    max_intermediate_bytes: Option<usize>,
+    max_live_bytes: Option<usize>,
+) -> PyResult<PyVerifiedRational> {
+    let mut limits = verification_limits(
+        timeout,
+        max_bytes,
+        max_work_units,
+        max_intermediate_bytes,
+        max_live_bytes,
+    )?;
+    let data = certificate_bytes(py, data, limits.max_bytes)?;
+    let cancellation = CancellationToken::new();
+    limits.cancellation = Some(cancellation.shared_flag());
+    let verified = run_with_signals(
+        py,
+        || cancellation.cancel(),
+        move || verify::verify_rational_with_limits(&data, &limits),
+    )?
+    .map_err(|error| of_verify(py, error))?;
+    verified_rational_to_python(py, verified)
+}
+
 fn add_exception_classes(m: &Bound<'_, PyModule>, classes: &Exceptions) -> PyResult<()> {
     let py = m.py();
     for (name, class) in [
@@ -3684,6 +4253,7 @@ fn add_exception_classes(m: &Bound<'_, PyModule>, classes: &Exceptions) -> PyRes
         ("MemoryLimitExceeded", &classes.memory_limit),
         ("LimitExceeded", &classes.limit_exceeded),
         ("InternalDefect", &classes.internal_defect),
+        ("Inconclusive", &classes.inconclusive),
     ] {
         m.add(name, class.bind(py))?;
     }
@@ -3716,6 +4286,8 @@ fn add_quotient_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
 fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyResultEnvelope>()?;
     m.add_class::<PyCertified>()?;
+    m.add_class::<PyCertifiedRational>()?;
+    m.add_class::<PyVerifiedRational>()?;
     m.add_class::<PyHilbertSeries>()?;
     m.add_class::<PyComputeReport>()?;
     m.add_class::<PyVerified>()?;
@@ -3735,5 +4307,6 @@ fn sylvester_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     add_value_classes(m)?;
     m.add_function(wrap_pyfunction!(verify_certificate, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rational_certificate, m)?)?;
     Ok(())
 }

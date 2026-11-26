@@ -3,6 +3,89 @@
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [semantic versioning](https://semver.org/).
 
+## 0.5.0 (2026-11-26)
+
+Certified rational bases: the `sylv-gb-cert-v3` certificate, its isolated
+verifier, and certification in the library, the command line, and the
+Python bindings. The `Limits` field and the changed Python and CLI results
+below can break existing callers. There is no compatibility alias.
+
+### Added
+
+- `sylv-gb-cert-v3` and its contract, `docs/certificate-v3.md`. A v3
+  certificate carries the rational input, the rational basis, and an
+  embedded v2 prime-field certificate. The verifier rejects a v1 prime
+  section before it parses any v1 byte. Kind 0 covers homogeneous
+  input. Kind 1 covers affine input: it adds the reduced basis `H` of the
+  homogenized input and checks the basis against `H` at `h = 1`. An
+  accepted certificate establishes that the input list in the certificate
+  and the basis generate the same ideal over `Q`, and that the basis is the
+  reduced Gröbner basis of that ideal under `grevlex-v1`. It says nothing
+  about the engine that produced the basis, and the input list belongs to
+  the certificate, so the caller compares it with its own list.
+- An isolated v3 verifier, reached through `verify::verify_rational` and
+  `verify::verify_rational_with_limits`. It returns `VerifiedRationalGb`,
+  with `RationalPoly`, `RationalTerm`, and `RationalCoeff`. It carries its
+  own big integers and rational arithmetic and depends on no `num-*`
+  crate. `verify::verify` does not read v3 bytes.
+- `Limits::max_coefficient_bytes` and `Cap::CoefficientBytes`, which cap one
+  numerator or denominator, including every intermediate value. New
+  `VerifyError` variants name v3 faults, among them `Contract`, `Kind`,
+  `Binding`, `PrimeSection`, `Coefficient`, `NotHomogeneous`,
+  `Divisibility`, `SpairRemainder`, `MembershipRemainder`, `Coverage`, and
+  the `Auxiliary` variants for findings about `H`.
+- `Ideal<Rationals>::certify_basis`, `groebner_basis_certified`,
+  `CertifiedRationalBasis`, and `RationalCertifyError`. `certify_basis`
+  certifies a basis the caller holds. `groebner_basis_certified` computes
+  the basis with the multimodular driver and then certifies it. Both write
+  a v3 certificate and run the isolated verifier on it before they return.
+  `RationalCertifyError::Inconclusive` (no tried prime confirmed the
+  candidate) and `AuxiliaryRejected` (the verifier rejected `H`) are not
+  refutations of the candidate. `Rejected` carries only findings that
+  refute the candidate, and only after the call decoded the certificate
+  again and found its lists equal to the caller's. `Defect` carries a
+  verifier rejection that only a defect of the writer or the prime leg
+  explains, including a certificate that encodes other lists than the
+  caller's and any `AuxiliaryDivisibility` finding.
+- `ResultEnvelope::from_certified_rational` and
+  `ResultEnvelope::verify_rational`, which store a v3 certificate in a
+  computation record and check it against the record.
+- CLI: `sylv certify --rationals` writes a v3 certificate with
+  `--certificate`, and `sylv certify --basis FILE` certifies a supplied
+  basis. `sylv verify` reads v3 certificates and computation records that
+  hold one. `sylv verify --max-work-units N` raises the verifier's work
+  cap, which a large certificate can pass at the default. `sylv gb
+  --certified` runs the same path over `Q`.
+- Python: `Ideal.groebner_basis_certified` and `Ideal.certify_basis` over
+  `Q`, `CertifiedRationalBasis`, `verify_rational`,
+  `ResultEnvelope.from_certified_rational`, `ResultEnvelope.verify_rational`,
+  and the `Inconclusive` exception. `Inconclusive` has a `reason`
+  attribute, `"primes"` or `"auxiliary"`. `LimitExceeded` has a `cap`
+  attribute that names the verifier cap on a cap stop. `CertificateInvalid`
+  reports a refuting finding, and `InternalDefect` reports a `Defect`.
+- CLI exit code 6 for an inconclusive result (`Inconclusive` and
+  `AuxiliaryRejected`). Exit code 4 reports a `Defect`.
+
+### Changed
+
+- The S-pair test behind `GroebnerBasis::from_polynomials` and the
+  `ContainsInput` stopping rule skips a pair whose leading monomials are
+  coprime or strictly chained. A pair is strictly chained when the leading
+  monomial of a third element divides their lcm, and its lcm with either
+  end differs from that lcm. The set of accepted bases does not change.
+  `docs/certificate-v3.md` section 4.4 states the lemma.
+- `verify::Limits` gains the field `max_coefficient_bytes`. A struct
+  literal that names every field of `Limits` no longer compiles without
+  it. A struct-update literal (`..Limits::default()`) still compiles.
+- Python `Ideal.groebner_basis_certified` over `Q` returns a
+  `CertifiedRationalBasis` instead of raising `ValueError`.
+- CLI `certify` and `gb --certified` over `Q` run the certified path
+  instead of exiting with a usage error.
+- CLI `sylv verify --out-format json` exits 2 before it reads the bytes,
+  with or without `--quiet`.
+- CLI `sylv certify --out-format json` prints the acceptance line and
+  writes the certificate only after the record re-verification succeeds.
+
 ## 0.4.0 (2026-10-03)
 
 Finite quotient algebras, polynomial arithmetic, budgeted expressions,

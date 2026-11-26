@@ -14,7 +14,9 @@ use std::mem::size_of;
 
 use crate::compute::{Budget, ComputeError, ComputeLimits, DEGREE_LIMIT, RunError};
 use crate::ideal::GroebnerBasis;
-use crate::poly::{ExponentOverflow, Polynomial, Term, divide_coefficients, heap_exps_bytes};
+use crate::poly::{
+    ExponentOverflow, Monomial, Polynomial, Term, divide_coefficients, heap_exps_bytes,
+};
 use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField};
 
 /// Why division does not return a result.
@@ -835,7 +837,8 @@ fn quotient_update_bound<D: Domain>(
 /// The checks run in one order, so the report is a function of the list:
 /// the ring of every element, then no zero element, then monic, then
 /// strictly descending leading monomials, then interreduced, then every
-/// S-polynomial reduces to zero. The last check is the Buchberger
+/// S-polynomial reduces to zero, except for the pairs
+/// [`pair_needs_reduction`] skips. The last check is the Buchberger
 /// criterion over the whole list, which is what makes the list a Gröbner
 /// basis of its own ideal.
 ///
@@ -929,9 +932,13 @@ fn check_pairs<D: Domain>(
     ops: &D::Ops,
     basis_bytes: usize,
 ) -> Result<(), BasisError> {
+    let leads = leading_monomials(polynomials);
     for left in 0..polynomials.len() {
         for right in (left + 1)..polynomials.len() {
             stop(limits)?;
+            if !pair_needs_reduction(&leads, left, right) {
+                continue;
+            }
             check(
                 limits,
                 basis_bytes.saturating_add(s_polynomial_bound(
@@ -950,6 +957,39 @@ fn check_pairs<D: Domain>(
         }
     }
     Ok(())
+}
+
+/// The leading monomial of every element, or `None` for a zero element.
+pub(crate) fn leading_monomials<D: Domain>(polynomials: &[Polynomial<D>]) -> Vec<Option<Monomial>> {
+    polynomials.iter().map(|poly| poly.lm().cloned()).collect()
+}
+
+/// Report whether the S-polynomial of the pair `(left, right)` must be
+/// reduced to show that the list is a Gröbner basis.
+///
+/// A pair needs no reduction when its leading monomials are coprime (the
+/// product criterion), or when it is strictly chained: the leading
+/// monomial of some third element divides `lcm(m_left, m_right)`, and the
+/// lcm of each end with that element divides it properly. Both tests read
+/// only the leading monomials, so which pairs are skipped does not depend
+/// on the order of the checks. If every other pair reduces to zero, an
+/// induction on the lcm in the divisibility order gives every pair an lcm
+/// representation; `docs/certificate-v3.md` section 4.4 states the lemma.
+pub(crate) fn pair_needs_reduction(leads: &[Option<Monomial>], left: usize, right: usize) -> bool {
+    let (Some(Some(m_left)), Some(Some(m_right))) = (leads.get(left), leads.get(right)) else {
+        return true;
+    };
+    if m_left.is_coprime(m_right) {
+        return false;
+    }
+    let lcm = m_left.lcm(m_right);
+    !leads.iter().enumerate().any(|(index, lead)| {
+        index != left
+            && index != right
+            && lead
+                .as_ref()
+                .is_some_and(|m| m.divides(&lcm) && m.lcm(m_left) != lcm && m.lcm(m_right) != lcm)
+    })
 }
 
 /// Report why the division stops now, or `None` to carry on.
@@ -1088,4 +1128,26 @@ fn term_capacity_delta_for_vec<D: Domain>(terms: &Vec<Term<D>>, additional: usiz
     let current = terms.capacity();
     let next = needed.max(current.saturating_mul(2));
     size_of::<Term<D>>().saturating_mul(next.saturating_sub(current))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lead(exps: &[u16]) -> Option<Monomial> {
+        Some(Monomial::from_exps(exps.iter().copied().collect()))
+    }
+
+    #[test]
+    fn coprime_and_strictly_chained_pairs_are_skipped() {
+        let leads = [lead(&[2, 1]), lead(&[1, 2]), lead(&[1, 1]), lead(&[3, 0])];
+        assert!(!pair_needs_reduction(&leads, 0, 1));
+        assert!(!pair_needs_reduction(&leads[1..], 0, 2));
+    }
+
+    #[test]
+    fn a_third_lead_with_an_equal_lcm_does_not_chain_the_pair() {
+        let leads = [lead(&[2, 1]), lead(&[1, 2]), lead(&[2, 2])];
+        assert!(pair_needs_reduction(&leads, 0, 1));
+    }
 }

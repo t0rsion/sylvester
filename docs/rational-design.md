@@ -94,12 +94,12 @@ coefficient vector before it is allocated.
 **CLI.** The command line interface provides eight subcommands (`gb`/`basis`,
 `certify`, `normal-form`/`nf`, `member`, `hilbert`, `dim`, `quotient`,
 `verify`), four formats (`ms`, `syl`, `text`, `json`), `.sylq` as a
-`syl`-format extension for a rational instance, and the six exit codes of
+`syl`-format extension for a rational instance, and the seven exit codes of
 section 8.4. JSON stores a `sylv-result-v1` computation record. The
 `quotient` command inspects finite-dimensional quotient algebras and writes
-labeled text. `--certificate` implies `--certified`, and
-`--certified` on a rational ring is a usage error (exit 2), reported
-before any engine runs, rather than attempted and failed. `--report`
+labeled text. `--certificate` implies `--certified`. This design first made
+`--certified` on a rational ring a usage error (exit 2). It now runs the
+certified path of `docs/certificate-v3.md`. `--report`
 together with `--certified` is also a usage error, since the certified
 path's single timed call has no separate counters to report. `--report`
 alone writes counters to standard error, so a basis on standard output
@@ -143,8 +143,11 @@ plane (section 2.2). Backward compatibility is not a goal.
 Over a prime field this crate returns either an engine claim or a value
 an isolated verifier accepted. Over the rationals it returns the result
 of a heuristic modular computation, which no isolated verifier has
-checked, and section 4 says why. Every rational result is weaker than
-every prime-field certified result, and the types say so.
+checked, and section 4 says why. A rational result that carries a
+`sylv-gb-cert-v3` certificate is certified only once the verifier accepts
+that certificate, and
+`docs/certificate-v3.md` states that contract. Every other rational result
+is weaker than every prime-field certified result, and the types say so.
 
 ## 1. Goals, scope, and the gate
 
@@ -199,9 +202,10 @@ design or holds the release for out-of-scope work.
 
 Not in this design: general monomial orders, elimination orders, FGLM, the
 radical, saturation, solving, coefficient fields other than `F_p` and
-`Q`, number fields, and modules. Certification over `Q` is a non-goal,
-and section 4 says what that costs and why the near alternative is not
-certification. The learn-and-apply modular trace is later work.
+`Q`, number fields, and modules. This design set certification over `Q`
+as a non-goal. Section 4 says what that cost and why a per-prime
+certificate is not certification. A later line added certification of a
+finished result, which `docs/certificate-v3.md` specifies. The learn-and-apply modular trace is later work.
 
 ### 1.4 Reference implementations
 
@@ -221,7 +225,9 @@ For general inhomogeneous input, none of the three proves its rational
 output in its default mode. Singular's `modStd` and Groebner.jl's
 `certify=true` document a guarantee for homogeneous input under their own
 hypotheses. This design implements neither homogeneous verification nor any
-other proof over `Q`. Section 4 states the crate's own position.
+other proof over `Q`. Section 4 states the crate's own position. A later
+line added homogeneous and affine certification of a finished result in
+`docs/certificate-v3.md`.
 
 ## 2. The coefficient parameter
 
@@ -287,10 +293,12 @@ A runtime tag on the ring, with an enum of term storages, was the first
 draft. The type parameter wins on three points.
 
 1. It removes runtime errors that have no reason to exist.
-   `groebner_basis_certified` is an inherent method on
-   `Ideal<PrimeField>` and does not exist on `Ideal<Rationals>`, so "you
-   cannot certify over Q" is a compile error, not a `CertifyError`
-   variant. `PolynomialRing::modulus` stays `u64` on the prime-field ring
+   `Ideal<PrimeField>` and `Ideal<Rationals>` each have an inherent
+   `groebner_basis_certified` with its own return type, so a prime-field
+   certificate over `Q` is a compile error, not a `CertifyError` variant.
+   The first draft had no certified path over `Q`. The v3 contract added
+   one.
+   `PolynomialRing::modulus` stays `u64` on the prime-field ring
    instead of becoming `Option<u64>` for every caller.
 2. The engines keep concrete types. `src/compute/classic.rs`,
    `src/cert/**`, and `src/compute/f4/**` take `Polynomial<PrimeField>`
@@ -316,7 +324,7 @@ The migration touches the following files.
 | `src/ring/rational.rs` | new: `RationalOps`, clear denominators, content division, the image of a cleared polynomial mod `p` |
 | `src/poly.rs` | `Polynomial<D>`, `Term<D>`; `add`, `sub`, `scale_monomial`, `sub_scaled`, `make_monic`, `normal_form_refs`, `s_polynomial`, `push_term`, `check_operand` take `&D::Ops` in place of `p: u64`; `Monomial::checked_mul` and `sub_scaled_checked` (section 5); `Display` gains the sign path; `heap_bytes` counts coefficients |
 | `src/ideal.rs` | `Ideal<D>`, `GroebnerBasis<D>` with `D::BasisMeta`; manual `PartialEq`; the compute methods split into one `impl` per domain; the public checked constructor of section 5 |
-| `src/certificate.rs` | `CertifiedGroebnerBasis` holds `GroebnerBasis<PrimeField>`. It gains no parameter of its own, since rational certification does not exist |
+| `src/certificate.rs` | `CertifiedGroebnerBasis` holds `GroebnerBasis<PrimeField>`. It gains no parameter of its own. Rational certification has its own type, `CertifiedRationalBasis` |
 | `src/compute/mod.rs` | signatures over the prime-field types; `ComputeLimits` (section 3.8); `verify::Limits` is imported as `VerifyLimits` and `cert::Budget` is renamed `WriterBudget`, because the public `Budget` of section 5 takes the short name |
 | `src/compute/classic.rs`, `src/compute/interreduce.rs`, `src/cert/**` | prime-field signatures; bodies unchanged except the memory meters below |
 | `src/compute/f4/mod.rs` | prime-field types at the boundary (`start`, `max_exponent`, `intern_generators`, `convert_out`), `Limits` folded into `ComputeLimits`, an internal thread count forced to 1 by the modular driver, and the cancellation check of section 3.8 in `Deadline::tick` |
@@ -714,10 +722,13 @@ follow. The gap is exactly the failure this repository already knows:
 `G = {1}` passes T1 and T2 on every input. `tests/known_defects.rs`
 exists because an output-only check accepts `{1}`, so the docstring of
 `RationalStop::ContainsInput`, the README, and this section all say it.
-Closing the gap needs cofactors over `Q`, which is section 4.
+Closing the gap needed cofactors over `Q`, which is section 4. The crate
+did not take that route. A v3 certificate establishes equality over `Q`
+without cofactors.
 
-Cost. T2 enumerates every pair of `G` and divides over `Q`, with the
-coefficient growth the multimodular pipeline exists to avoid. The cost of
+Cost. T2 divides the S-polynomial of every pair of `G` except a pair whose
+leading monomials are coprime or strictly chained, with the coefficient
+growth the multimodular pipeline exists to avoid. The cost of
 T2 is a measured property of the harness runs, not a claim made here.
 
 ### 3.8 Limits, threads, cancellation, determinism
@@ -839,6 +850,13 @@ with msolve is what the record will say, and no ratio is claimed here.
 
 ## 4. Certification over Q
 
+This section is the design as written before the v3 contract. It argues
+that a per-prime certificate would not certify the lift. The crate later
+added certification of a finished basis, which does not certify the lift
+either: `docs/certificate-v3.md` writes the rational basis in the
+certificate and checks it over `Q` with exact arithmetic, so the checked
+object is the result and not the steps that produced it.
+
 ### 4.1 What a per-prime certificate would prove
 
 Over `F_p`, `groebner_basis_certified` returns a value only after an
@@ -857,13 +875,13 @@ conclusion, which is worse than an honest unverified one.
 
 ### 4.2 The stopping rule
 
-There is no certified path over `Q`, and the type system says so:
-`groebner_basis_certified` is an inherent method on `Ideal<PrimeField>`,
-so `Ideal<Rationals>` does not have it and no runtime error variant is
-needed. `CertifiedGroebnerBasis` holds a `GroebnerBasis<PrimeField>` and
-takes no parameter of its own. The CLI and the Python bindings, which
-learn the domain at run time, report the refusal at their own boundary
-(sections 8.4 and 9.3).
+The design had no certified path over `Q`, and the type system said so:
+`groebner_basis_certified` was an inherent method on `Ideal<PrimeField>`
+alone. `CertifiedGroebnerBasis` holds a `GroebnerBasis<PrimeField>` and
+takes no parameter of its own. `Ideal<Rationals>` now has its own
+`groebner_basis_certified` and `certify_basis`, which return
+`CertifiedRationalBasis`. The stopping rule below stays the uncertified
+path, and its `Established` values keep the meaning given here.
 
 Every basis carries what its domain records about its own origin, through
 `D::BasisMeta`:
@@ -922,7 +940,9 @@ that sum. `Established` names propositions; the counters sit beside it.
 
 ### 4.3 What a rational certificate would take
 
-This is here because the answer shapes later work. Certification over `Q`
+This section records the cofactor route, which the crate did not take.
+`docs/certificate-v3.md` does not carry cofactors. It bounds dimensions
+with a prime-field certificate instead. A cofactor certificate over `Q`
 needs, for each `g` in `G`, an identity `g = sum_i h_i f_i` over `Q` that
 a verifier can check by multiplying out.
 
@@ -943,7 +963,8 @@ measurement: cofactor coefficients over `Q` are expected to be much
 larger than basis coefficients, which would push both the certificate
 bytes and the verifier's multiplication past what the caps in
 `docs/certificate-v2.md` section 8 are set for. Before anyone designs a
-v3 schema, that expectation needs a number from a real cofactor lift.
+v3 schema, that expectation needed a number from a real cofactor lift. The
+v3 schema that exists avoids the question and does not answer it.
 
 ## 5. Normal form, membership, and a basis the caller brings
 
@@ -1046,10 +1067,10 @@ monomials and their least common multiple fit. The check uses
 `Monomial::checked_mul` and `Polynomial::sub_scaled_checked` throughout,
 so the case is an error and not a panic.
 
-A checked basis is a check, not a certificate. Over `F_p` the certified
-path is still the only one an isolated verifier stands behind, and over
-`Q` the basis records `RationalMeta::Checked`, so `lift()` returns
-`None`.
+A checked basis is a check, not a certificate. Over `Q` the basis records
+`RationalMeta::Checked`, so `lift()` returns `None`.
+`Ideal<Rationals>::certify_basis` takes such a basis and writes a v3
+certificate for it.
 
 `NormalFormError` has four variants: `RingMismatch`,
 `ExponentLimit { limit }`, `Timeout`, and `MemoryLimitExceeded`.
@@ -1198,7 +1219,7 @@ is a break, disclosed in `CHANGELOG.md`, with no alias left behind.
 | `Polynomial::terms` | `(u64, &[u16])` | `(&D::Coeff, &[u16])`; `Felt::value()` gives the `u64` back |
 | `PolynomialRing::polynomial` | `(i64, exps)` | `(impl Into<Coefficient>, exps)` |
 | budget | fields of `ComputeOptions` | a `Budget` value held by `ComputeOptions` |
-| `groebner_basis_certified` | on `Ideal` | on `Ideal<PrimeField>` only |
+| `groebner_basis_certified` | on `Ideal` | on `Ideal<PrimeField>`; a later line adds `Ideal<Rationals>` |
 | `CertifiedGroebnerBasis::basis` | `&GroebnerBasis` | `&GroebnerBasis<PrimeField>` |
 
 Added: `Domain`, `PrimeField`, `Rationals`, `DomainOps`, `PrimeOps`,
@@ -1396,11 +1417,13 @@ share one deadline. A command whose remaining time reaches zero exits 3.
 
 `sylv gb --certified --certificate out.cert` runs the certified path and
 writes the accepted certificate bytes, both formats, with no encoding
-step. Over `Q` there is no certified path, so the flag is a usage error
-naming the domain (exit 2).
+step. Over `Q` the flag first was a usage error naming the domain (exit 2).
+It now runs the certified path and writes `sylv-gb-cert-v3` bytes.
 
-`sylv verify out.cert` runs `verify::verify_with_limits` on bytes it did
-not produce and never loads an engine. `--max-bytes` applies before the
+`sylv verify out.cert` runs a verifier on bytes it did not produce and
+never loads an engine. It dispatches on the magic: v3 bytes go to
+`verify::verify_rational_with_limits`, and other bytes go to
+`verify::verify_with_limits`. `--max-bytes` applies before the
 file is read: the reader takes at most `max + 1` bytes, from a file or
 from standard input, and rejects anything longer without allocating past
 the cap. What the command can print is limited by what a certificate
@@ -1415,11 +1438,12 @@ line would corrupt `ms` and `syl` output for the next tool that reads it.
 | code | meaning |
 |---|---|
 | 0 | success; for `normal-form` a remainder was printed, for `verify` the bytes were accepted |
-| 1 | the verifier rejected untrusted certificate bytes |
+| 1 | the verifier rejected untrusted certificate bytes, or rejected a certificate on a finding that refutes the candidate |
 | 2 | usage, input, or an operation the domain does not offer; a supplied basis that fails a shape or Gröbner check (`BasisError::{RingMismatch, ZeroPolynomial, NotMonic, NotSorted, NotInterreduced, NotGroebner}`), since that is bad input |
 | 3 | a resource or structural limit: any `ComputeError`, `NormalFormError::{ExponentLimit, Timeout, MemoryLimitExceeded}`, `BasisError::{ExponentLimit, Timeout, MemoryLimitExceeded}`, `HilbertError`, a verifier cap or deadline, writer exhaustion |
-| 4 | an internal defect: the crate wrote a certificate its own verifier rejected, an emitter fault, or an input mismatch on the certified path |
+| 4 | an internal defect: the crate wrote a certificate its own verifier rejected on a finding that no candidate explains, an emitter fault, or an input mismatch on the certified path |
 | 5 | an input or output failure: a file that cannot be read or written, or a broken pipe |
+| 6 | an inconclusive result: certification over `Q` neither confirmed nor refuted the candidate (`Inconclusive`, `AuxiliaryRejected`) |
 
 Code 1 is reserved for untrusted bytes. A freshly written certificate
 that fails its own verifier is a defect in this crate, not an invalid
@@ -1523,8 +1547,8 @@ exception. Ring, parser, basis-shape, and rejected-certificate errors map to
 `BudgetExhausted`; degree, exponent, table, prime, and verifier-cap limits map
 to `LimitExceeded`; internal contradictions map to `InternalDefect`. A
 `BasisError` retains `index`, `left`, and `right` where available. Asking
-`Ideal(rationals).groebner_basis_certified` raises `ValueError` naming the
-domain.
+`Ideal(rationals).groebner_basis_certified` first raised `ValueError`
+naming the domain. It now returns a `CertifiedRationalBasis`.
 
 `sylvester.verify` returns `VerifiedGroebnerBasis`, a class distinct from
 `GroebnerBasis`, with `input`, `basis`, `modulus`, and `nvars`. Its

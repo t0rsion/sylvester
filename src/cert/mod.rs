@@ -21,6 +21,7 @@ mod json;
 pub(crate) mod origin;
 mod represent;
 pub(crate) mod v2;
+pub(crate) mod v3;
 
 use crate::certificate::{CertifyError, EmitterFault, Place};
 use crate::compute::{ComputeError, ComputeLimits};

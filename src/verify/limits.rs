@@ -74,6 +74,13 @@ pub struct Limits {
     pub max_live_bytes: usize,
     /// The largest number of work units a v2 verification may charge.
     pub max_work_units: u64,
+    /// The largest number of bytes in one numerator or denominator of a v3
+    /// certificate, including every intermediate value the verifier forms.
+    ///
+    /// The decoder checks a declared length against this cap before it reads
+    /// the bytes. The arithmetic checks the prospective size of each result
+    /// before it computes the result.
+    pub max_coefficient_bytes: usize,
     /// The instant the work must stop at.
     pub deadline: Option<Instant>,
     /// A shared stop flag. A set flag reports `DeadlineExceeded`.
@@ -103,6 +110,7 @@ impl Default for Limits {
             max_total_division_steps: 64_000_000,
             max_live_bytes: 512 << 20,
             max_work_units: 4_000_000_000,
+            max_coefficient_bytes: 1 << 20,
             deadline: None,
             cancellation: None,
         }

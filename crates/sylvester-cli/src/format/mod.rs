@@ -306,6 +306,69 @@ pub fn render_verified(polynomial: &verify::Poly) -> Rendered {
     }
 }
 
+/// Render a rational polynomial a verifier accepted.
+///
+/// A coefficient reads `-2/3` or `5`, as `Display` writes it over `Q`.
+pub fn render_verified_rational(polynomial: &verify::RationalPoly) -> Rendered {
+    Rendered {
+        terms: polynomial
+            .terms()
+            .iter()
+            .map(|term| {
+                let coeff = term.coeff();
+                let mut text = String::new();
+                if coeff.is_negative() {
+                    text.push('-');
+                }
+                text.push_str(&decimal(coeff.numerator_le_bytes()));
+                let denominator = decimal(coeff.denominator_le_bytes());
+                if denominator != "1" {
+                    text.push('/');
+                    text.push_str(&denominator);
+                }
+                (text, term.mono().exps().to_vec())
+            })
+            .collect(),
+    }
+}
+
+/// The decimal digits of a little-endian magnitude.
+fn decimal(le_bytes: &[u8]) -> String {
+    const CHUNK: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = le_bytes
+        .chunks(4)
+        .map(|chunk| {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u32::from_le_bytes(word)
+        })
+        .collect();
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+    if limbs.is_empty() {
+        return "0".to_string();
+    }
+    let mut groups = Vec::new();
+    while !limbs.is_empty() {
+        let mut remainder = 0u64;
+        for limb in limbs.iter_mut().rev() {
+            let value = (remainder << 32) | u64::from(*limb);
+            *limb = (value / CHUNK) as u32;
+            remainder = value % CHUNK;
+        }
+        groups.push(remainder);
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+    }
+    let mut text = groups.pop().map_or_else(String::new, |top| top.to_string());
+    for group in groups.iter().rev() {
+        text.push_str(&format!("{group:09}"));
+    }
+    text
+}
+
 /// The polynomial as an expression in the syntax `parse_polynomial` reads.
 ///
 /// It is what `Display` writes for the same polynomial.
@@ -394,6 +457,21 @@ pub fn write(
 mod tests {
     use super::*;
     use sylvester::PolynomialRing;
+
+    #[test]
+    fn decimal_reads_little_endian_magnitudes() {
+        assert_eq!(decimal(&[]), "0");
+        assert_eq!(decimal(&[1]), "1");
+        assert_eq!(decimal(&[0xff, 0xff]), "65535");
+        assert_eq!(
+            decimal(&[0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            "18446744073709551616"
+        );
+        assert_eq!(
+            decimal(&1_000_000_000_000_000_000u64.to_le_bytes()),
+            "1000000000000000000"
+        );
+    }
 
     #[test]
     fn an_expression_is_what_display_writes() {

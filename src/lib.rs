@@ -10,12 +10,18 @@
 //! the exact domain `Q`. The monomial order is grevlex over that variable
 //! order, and certificates name it `grevlex-v1`. [`Ideal::groebner_basis`]
 //! returns the basis the engine computed.
-//! [`Ideal::groebner_basis_certified`] returns one a verifier accepted.
+//! [`Ideal::groebner_basis_certified`] returns one a verifier accepted, over
+//! either domain.
 //!
 //! Over `Q` the engine is multimodular: it computes a basis modulo many
-//! primes and lifts the residues to rational numbers. That path is a
-//! heuristic and has no certified form. `GroebnerBasis::lift` carries the
-//! counters of the run and names what its stopping rule observed.
+//! primes and lifts the residues to rational numbers. That computation is a
+//! heuristic. `GroebnerBasis::lift` carries the counters of the run and
+//! names what its stopping rule observed. `Ideal<Rationals>::certify_basis`
+//! and `groebner_basis_certified` check a result afterward: they write a
+//! `sylv-gb-cert-v3` certificate, and an accepted one establishes that the
+//! input and the basis generate the same ideal over `Q` and that the basis
+//! is its reduced Gröbner basis. A call can end in
+//! `RationalCertifyError::Inconclusive`, which is not a refutation.
 //! `Ideal<Rationals>::check_basis_equality` supplies a separate exact
 //! library check under a budget. It has no independent certificate.
 //!
@@ -64,12 +70,12 @@
 //! [`Ideal::groebner_basis`] is the unproven path. It reports an exhausted
 //! budget, or a monomial past the width of one exponent, and nothing else
 //! about the basis it returns.
-//! [`Ideal::groebner_basis_certified`] runs the backend the options name
-//! and writes a certificate for it. It returns a value only after the
-//! independent verifier in [`verify`] accepts the bytes, and the basis it
-//! returns is decoded from those bytes. The format follows the backend:
-//! the classic backend writes `sylv-gb-cert-v1` from the cofactors it
-//! tracks, and F4 writes `sylv-gb-cert-v2` from the trace it records.
+//! Over `F_p`, [`Ideal::groebner_basis_certified`] runs the backend the
+//! options name and writes a certificate for it. It returns a value only
+//! after the independent verifier in [`verify`] accepts the bytes, and the
+//! basis it returns is decoded from those bytes. The format follows the
+//! backend: the classic backend writes `sylv-gb-cert-v1` from the cofactors
+//! it tracks, and F4 writes `sylv-gb-cert-v2` from the trace it records.
 //!
 //! # Backends
 //!
@@ -105,7 +111,9 @@ mod hilbert;
 mod ideal;
 mod normal_form;
 mod poly;
+mod prime_leg;
 mod quotient;
+mod rational_certify;
 mod rational_check;
 mod result;
 mod ring;
@@ -124,6 +132,7 @@ pub use ideal::{GroebnerBasis, Ideal};
 pub use normal_form::{BasisError, DivisionResult, NormalFormError};
 pub use poly::Polynomial;
 pub use quotient::{FiniteQuotient, MultiplicationMatrix, QuotientError, UnivariatePolynomial};
+pub use rational_certify::{CertifiedRationalBasis, RationalCertifyError};
 pub use rational_check::{EqualityCheckError, RationalEqualityCheck, RationalEqualityMetrics};
 pub use result::{ClaimedProvenance, EnvelopeDomain, EnvelopeError, ResultEnvelope};
 pub use ring::{

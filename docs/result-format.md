@@ -19,8 +19,10 @@ The provenance values are `unverified`, `supplied_basis`, `unchanged`,
 untrusted claim on loading. Changing this field cannot establish a fact.
 
 `unchanged`, `contains_input`, and `equals_input` apply to rational records.
-`certified` requires a prime-field record with attached certificate bytes.
-These shape checks do not validate the claims.
+`certified` requires attached certificate bytes. A prime-field record holds a
+`sylv-gb-cert-v1` or `sylv-gb-cert-v2` certificate. A rational record holds a
+`sylv-gb-cert-v3` certificate, and loading rejects other bytes by their first bytes
+(`SYLVQB`, then format 3). These shape checks do not validate the claims.
 
 `unchanged` establishes nothing about the input ideal. `contains_input`
 claims a reduced Gröbner basis of an ideal containing the input ideal.
@@ -32,7 +34,15 @@ the certificate's modulus, variable count, input, and basis with the record.
 Variable names are local labels; their order fixes the coordinates.
 `ResultEnvelope::verify_prime` performs the verification and comparison.
 It applies both the caller's verifier caps and the operation budget.
-Rational records have no certificate contract.
+
+For a rational record, `ResultEnvelope::verify_rational` runs the isolated
+`sylv-gb-cert-v3` verifier and compares the certificate's variable count,
+input, and basis with the record, term by term. It applies the same caps and
+budget. Acceptance establishes that the certificate's input and basis
+generate the same ideal over `Q` and that the basis is its reduced Gröbner
+basis. The comparison shows that the record states those lists. For affine
+input, `docs/certificate-v3.md` section 12 gives the statement. Variable names
+are local labels, as for prime-field records.
 
 `ResultEnvelope::from_prime` attaches optional raw bytes with an `unverified`
 claim. `ResultEnvelope::from_certified` verifies the certificate and its

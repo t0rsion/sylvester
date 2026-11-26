@@ -22,6 +22,8 @@ use self::io::{BudgetReader, BudgetWriter, CHUNK};
 
 const SCHEMA: &str = "sylv-result-v1";
 const ORDER: &str = "grevlex-v1";
+/// The first seven bytes of a `sylv-gb-cert-v3` certificate: `SYLVQB`, format 3.
+const V3_MAGIC: &[u8] = b"SYLVQB\x03";
 
 /// The coefficient domain named by a saved record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +55,8 @@ pub enum ClaimedProvenance {
     ContainsInput,
     /// The producer checked equality with the input ideal.
     EqualsInput,
-    /// The producer reports an accepted prime-field certificate.
+    /// The producer reports an accepted certificate: `sylv-gb-cert-v1` or
+    /// `sylv-gb-cert-v2` over a prime field, or `sylv-gb-cert-v3` over `Q`.
     Certified,
 }
 
@@ -195,6 +198,45 @@ impl ResultEnvelope {
             verification_limits.memory = Some(cap.saturating_sub(external));
         }
         record.verify_prime_with_limits(&caps, &verification_limits)?;
+        record.claimed_provenance = ClaimedProvenance::Certified;
+        Ok(record)
+    }
+
+    /// Record a certified rational basis after matching the certificate to
+    /// this input.
+    ///
+    /// The `sylv-gb-cert-v3` bytes are verified again to bind their input and
+    /// basis to the saved statement, and the record claims `certified`. The
+    /// verification uses the caps that certification used, so bytes that
+    /// certification accepted do not stop on a default cap. An exhausted
+    /// budget does not produce a record.
+    pub fn from_certified_rational(
+        input: &Ideal<Rationals>,
+        certified: &crate::CertifiedRationalBasis,
+        budget: Budget,
+    ) -> Result<Self, EnvelopeError> {
+        let limits = ComputeLimits::of_budget(&budget);
+        let mut record = Self::build(
+            input,
+            certified.basis(),
+            EnvelopeDomain::Rationals,
+            ClaimedProvenance::Unverified,
+            Some(certified.certificate()),
+            &limits,
+        )?;
+        let external = source_bytes_with_limits(input, certified.basis(), &limits)?
+            .saturating_add(certified.certificate().len());
+        check(
+            &limits,
+            external.saturating_add(record.heap_bytes_with_limits(&limits)?),
+        )?;
+        let caps = verification::certification_caps(&limits);
+        let mut verification_limits = limits.clone();
+        if let Some(cap) = limits.memory {
+            verification_limits.memory = Some(cap.saturating_sub(external));
+        }
+        let extra = usize::from(certified.is_affine());
+        record.verify_rational_wide(&caps, &verification_limits, extra)?;
         record.claimed_provenance = ClaimedProvenance::Certified;
         Ok(record)
     }
@@ -368,20 +410,27 @@ impl ResultEnvelope {
             }
             EnvelopeDomain::Rationals => {
                 PolynomialRing::rationals(&self.variables).map_err(EnvelopeError::Ring)?;
-                if self.certificate.is_some() {
-                    return Err(EnvelopeError::Format(
-                        "rational records have no certificate contract".into(),
-                    ));
-                }
+                self.check_rational_certificate_shape()?;
             }
         }
         Ok(())
     }
 
+    /// A rational record holds no certificate or a `sylv-gb-cert-v3` one.
+    ///
+    /// The check reads the magic only. No verifier runs.
+    pub(super) fn check_rational_certificate_shape(&self) -> Result<(), EnvelopeError> {
+        match &self.certificate {
+            Some(bytes) if !bytes.starts_with(V3_MAGIC) => Err(EnvelopeError::Format(
+                "a rational record holds a sylv-gb-cert-v3 certificate or none".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn check_claim_shape(&self) -> Result<(), EnvelopeError> {
         match (&self.domain, self.claimed_provenance) {
-            (EnvelopeDomain::Rationals, ClaimedProvenance::Certified)
-            | (
+            (
                 EnvelopeDomain::PrimeField { .. },
                 ClaimedProvenance::Unchanged
                 | ClaimedProvenance::ContainsInput

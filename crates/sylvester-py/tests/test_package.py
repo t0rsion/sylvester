@@ -1,5 +1,6 @@
 """The package shim, the version, and the typing stubs."""
 
+import ast
 import pathlib
 from importlib import metadata
 
@@ -16,10 +17,70 @@ def test_the_shim_and_the_extension_export_the_same_names():
     assert set(sylvester.__all__) == exported | {"__version__"}
 
 
-def test_every_exported_name_is_in_the_stub():
-    stub = pathlib.Path(sylvester.__file__).with_name("__init__.pyi").read_text()
-    for name in sylvester.__all__:
-        assert name in stub, name
+def parsed_stub():
+    path = pathlib.Path(sylvester.__file__).with_name("__init__.pyi")
+    return ast.parse(path.read_text())
+
+
+def public_members(node):
+    """The public methods and properties the stub declares for a class."""
+    return {
+        member.name
+        for member in node.body
+        if isinstance(member, ast.FunctionDef) and not member.name.startswith("_")
+    }
+
+
+def test_the_stub_declares_exactly_the_exported_classes_and_functions():
+    tree = parsed_stub()
+    stub_classes = {
+        node.name for node in tree.body if isinstance(node, ast.ClassDef)
+    }
+    stub_functions = {
+        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    classes = {
+        name
+        for name in sylvester.__all__
+        if isinstance(getattr(sylvester, name), type)
+    }
+    functions = {
+        name
+        for name in sylvester.__all__
+        if name != "__version__" and callable(getattr(sylvester, name))
+    } - classes
+    assert stub_classes == classes
+    assert stub_functions == functions
+
+
+def test_the_stub_and_the_runtime_agree_on_the_members_of_each_class():
+    runtime = {
+        name: getattr(sylvester, name)
+        for name in sylvester.__all__
+        if isinstance(getattr(sylvester, name), type)
+    }
+    for node in parsed_stub().body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        cls = runtime[node.name]
+        if issubclass(cls, BaseException):
+            # Exception attributes are set when the error is raised, and the
+            # inherited members belong to BaseException.
+            continue
+        actual = {name for name in dir(cls) if not name.startswith("_")}
+        assert public_members(node) == actual, node.name
+
+
+def test_the_exception_stub_declares_the_runtime_hierarchy():
+    for node in parsed_stub().body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        cls = getattr(sylvester, node.name)
+        if not issubclass(cls, BaseException):
+            continue
+        declared = [ast.unparse(base) for base in node.bases]
+        actual = [base.__name__ for base in cls.__bases__]
+        assert declared == actual, node.name
 
 
 def test_the_package_ships_the_typing_marker():

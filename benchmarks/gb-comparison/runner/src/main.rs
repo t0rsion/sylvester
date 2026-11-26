@@ -1,6 +1,7 @@
 //! One-instance-per-invocation runner for the sylvester Gröbner engine.
 //!
-//! Usage: sylv-runner <input> <f4|classic|certified|f4-certified|rational>
+//! Usage: sylv-runner <input>
+//! <f4|classic|certified|f4-certified|rational|rational-certified>
 //! <threads> <modulus>
 //!
 //! `threads` goes to `ComputeOptions::threads`. A count of 1 keeps the
@@ -23,12 +24,27 @@
 //! other four, so a caller passes `0` by convention, matching the
 //! characteristic line of the `.ms` format.
 //!
+//! `rational-certified` reads the same `.sylq` input as `rational`. It
+//! first runs a plain `Ideal::<Rationals>::groebner_basis` and prints
+//! `DRIVER_S`, its wall seconds (`DRIVER_STATUS <reason>` if it stops
+//! first). It then runs `Ideal::<Rationals>::groebner_basis_certified`
+//! with `RationalOptions::new()` and prints `TIME_S` and `CERTIFY_S`, both
+//! the wall seconds of the whole certified call (driver, writer, and
+//! bundled verifier), `SIZE`, the basis in the format below, `KIND
+//! <homogeneous|affine>`, and `CERT_BYTES <n>`. It last runs
+//! `sylvester::verify::verify_rational` with default limits on those bytes
+//! and prints `VERIFY_S <seconds>` and `VERIFY_OUTCOME accepted`, or
+//! `VERIFY_OUTCOME exhausted <error>` or `VERIFY_OUTCOME rejected
+//! <error>`. Each of the two calls has a 600 s timeout. A call that stops
+//! early prints `STATUS TIMEOUT`, `STATUS MEMORY`, or `STATUS ERROR
+//! <error>` with its `TIME_S`. A `STATUS ERROR` exits with code 1.
+//!
 //! Input format for `f4`, `classic`, `certified`, and `f4-certified`
 //! (`.syl`): line 1 = nvars; each further line = one polynomial as terms
 //! separated by ';', each term "coeff,e1,e2,...,en", coeff a decimal
 //! integer.
 //!
-//! Input format for `rational` (`.sylq`): the same shape as `.syl`, line
+//! Input format for `rational` and `rational-certified` (`.sylq`): the same shape as `.syl`, line
 //! for line and term for term, except a term's coefficient field also
 //! accepts "numerator/denominator". `.sylq` is a separate extension
 //! rather than a characteristic line inside `.syl`, because `.syl` carries
@@ -64,7 +80,7 @@ use std::time::{Duration, Instant};
 
 use sylvester::{
     Backend, ComputeError, ComputeOptions, ComputeReport, Established, Felt, ModularLift,
-    Polynomial, PolynomialRing, RationalOptions, Rationals,
+    Polynomial, PolynomialRing, RationalCertifyError, RationalOptions, Rationals,
 };
 
 fn grevlex_cmp(a: &[u16], b: &[u16]) -> Ordering {
@@ -232,7 +248,7 @@ fn parse_coeff_q(field: &str) -> sylvester::Coefficient {
     }
 }
 
-fn run_rational(text: &str, threads: usize) {
+fn parse_rational_ideal(text: &str) -> sylvester::Ideal<Rationals> {
     let (nvars, lines) = read_nvars_and_lines(text);
     let names = variable_names(nvars);
     let ring = PolynomialRing::rationals(names).expect("rational ring");
@@ -249,7 +265,11 @@ fn run_rational(text: &str, threads: usize) {
         }
         polys.push(ring.polynomial(terms).expect("exponent vector width"));
     }
-    let ideal = ring.ideal(polys).expect("one ring");
+    ring.ideal(polys).expect("one ring")
+}
+
+fn run_rational(text: &str, threads: usize) {
+    let ideal = parse_rational_ideal(text);
 
     // The multimodular driver runs each prime on one thread; `threads`
     // sets how many prime runs go at once, matching how `threads` sets
@@ -279,6 +299,67 @@ fn run_rational(text: &str, threads: usize) {
         }
         Err(e) => {
             println!("STATUS ERROR {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_rational_certified(text: &str, threads: usize) {
+    let ideal = parse_rational_ideal(text);
+    let options = || {
+        RationalOptions::new().compute(
+            ComputeOptions::new()
+                .threads(threads)
+                .timeout(Duration::from_secs(600)),
+        )
+    };
+
+    let start = Instant::now();
+    let plain = ideal.groebner_basis(options());
+    let driver_s = start.elapsed().as_secs_f64();
+    match plain {
+        Ok(_) => println!("DRIVER_S {driver_s}"),
+        Err(e) => println!("DRIVER_STATUS {e}"),
+    }
+
+    let start = Instant::now();
+    let result = ideal.groebner_basis_certified(options());
+    let elapsed = start.elapsed().as_secs_f64();
+    match result {
+        Ok(run) => {
+            let affine = run.is_affine();
+            let (basis, bytes) = run.into_parts();
+            println!("TIME_S {elapsed}");
+            println!("CERTIFY_S {elapsed}");
+            println!("SIZE {}", basis.len());
+            let polys: Vec<Polynomial<Rationals>> = basis.into_polynomials();
+            print_basis_rational(&polys);
+            println!("KIND {}", if affine { "affine" } else { "homogeneous" });
+            println!("CERT_BYTES {}", bytes.len());
+            let vstart = Instant::now();
+            let verdict = sylvester::verify::verify_rational(&bytes);
+            let verify_s = vstart.elapsed().as_secs_f64();
+            println!("VERIFY_S {verify_s}");
+            match verdict {
+                Ok(_) => println!("VERIFY_OUTCOME accepted"),
+                Err(e) if e.is_exhaustion() => println!("VERIFY_OUTCOME exhausted {e}"),
+                Err(e) => println!("VERIFY_OUTCOME rejected {e}"),
+            }
+            print_peak_rss();
+        }
+        Err(RationalCertifyError::Timeout) => {
+            println!("STATUS TIMEOUT");
+            println!("TIME_S {elapsed}");
+            print_peak_rss();
+        }
+        Err(RationalCertifyError::MemoryLimitExceeded) => {
+            println!("STATUS MEMORY");
+            println!("TIME_S {elapsed}");
+            print_peak_rss();
+        }
+        Err(e) => {
+            println!("STATUS ERROR {e}");
+            println!("TIME_S {elapsed}");
             std::process::exit(1);
         }
     }
@@ -396,7 +477,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 5 {
         eprintln!(
-            "usage: sylv-runner <input> <f4|classic|certified|f4-certified|rational> <threads> <modulus>"
+            "usage: sylv-runner <input> <f4|classic|certified|f4-certified|rational|rational-certified> <threads> <modulus>"
         );
         std::process::exit(2);
     }
@@ -406,6 +487,10 @@ fn main() {
 
     if mode == "rational" {
         run_rational(&text, threads);
+        return;
+    }
+    if mode == "rational-certified" {
+        run_rational_certified(&text, threads);
         return;
     }
     let modulus: u64 = args[4].parse().expect("modulus");

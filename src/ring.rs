@@ -73,9 +73,10 @@ impl sealed::Sealed for PrimeField {}
 /// The domain of the rational numbers `Q`.
 ///
 /// A coefficient is exact: no modulus reduces it and no rounding touches
-/// it. There is no certified path over `Q`, so
-/// [`Ideal::groebner_basis_certified`] is a method of `Ideal<PrimeField>`
-/// alone.
+/// it. Over `Q`, certification is a separate inherent method of
+/// `Ideal<Rationals>`, [`Ideal::groebner_basis_certified`], which returns a
+/// `CertifiedRationalBasis` from the v3 verifier. The plain driver result
+/// stays a heuristic.
 ///
 /// [`Ideal::groebner_basis_certified`]: crate::Ideal::groebner_basis_certified
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -196,7 +196,8 @@ ideal.
 
 ## Rational results and provenance
 
-The rational driver is multimodular and heuristic. It has no certified path.
+The rational driver is multimodular and heuristic. Certification over `Q`
+is a separate step, described below.
 `basis.lift()` returns the counters and the stopping claim when the basis came
 from a rational computation. `"unchanged"` records a lift that stayed the
 same over its confirming primes and establishes nothing about the input ideal.
@@ -210,9 +211,9 @@ metrics. `ResultEnvelope.from_checked_rational` records its `"equals_input"`
 claim for later inspection.
 
 `ResultEnvelope` stores input and basis expressions, ring metadata, an
-untrusted provenance claim, and optional prime-field certificate bytes. It
-provides `from_prime`, `from_certified`, `from_rational`,
-`from_checked_rational`, `from_json`, and `to_json`.
+untrusted provenance claim, and optional certificate bytes. It
+provides `from_prime`, `from_certified`, `from_certified_rational`,
+`from_rational`, `from_checked_rational`, `from_json`, and `to_json`.
 
 ```python
 record = sylvester.ResultEnvelope.from_prime(
@@ -228,15 +229,17 @@ checked = loaded.verify_prime(max_bytes=1 << 20, max_work_units=1 << 20)
 
 Loading a record keeps `claimed_provenance` as data. `verify_prime` verifies
 the stored certificate under configurable verifier caps and checks that the
-accepted input and basis match the record. Rational records have no
-certificate contract. The record exposes `domain`, `variables`, `input`,
-`basis`, `claimed_provenance`, and `certificate`.
+accepted input and basis match the record. `verify_rational` does the same
+for a record that holds a `sylv-gb-cert-v3` certificate. The record exposes
+`domain`, `variables`, `input`, `basis`, `claimed_provenance`, and
+`certificate`.
 
 ## Certificates and verifier caps
 
-`Ideal.groebner_basis_certified()` is available over a prime field. It returns
+Over a prime field, `Ideal.groebner_basis_certified()` returns
 `CertifiedGroebnerBasis` only after an independent verifier accepts the
-certificate. The value exposes `basis` and `certificate`.
+certificate. The value exposes `basis` and `certificate`. Over `Q`, see
+"Rational certificates" below.
 
 `sylvester.verify(data)` accepts certificate bytes without using an engine.
 The optional caps bound the verifier:
@@ -254,9 +257,59 @@ verified = sylvester.verify(
 
 The byte caps cover certificate input, intermediate data, and live verifier
 data. `max_work_units` bounds verifier work. An exhausted cap raises
-`LimitExceeded` or `Timeout` according to the cap. Certificate schemas store
+`LimitExceeded`, which sets `limit` and `cap` (the name of the cap). A
+passed deadline raises `Timeout`. Certificate schemas store
 variable positions rather than names, so `VerifiedGroebnerBasis` prints its
 polynomials with synthetic names `x1`, `x2`, and so on.
+
+## Rational certificates
+
+Over `Q`, `Ideal.groebner_basis_certified()` and `Ideal.certify_basis(basis)`
+return a `CertifiedRationalBasis` with a `sylv-gb-cert-v3` certificate. The
+value exposes `basis`, `certificate`, and `is_affine`.
+
+```python
+ring = sylvester.PolynomialRing.rationals(["a", "b", "c", "d"])
+ideal = ring.ideal([
+    ring.parse("a*c - b^2"),
+    ring.parse("a*d - b*c"),
+    ring.parse("b*d - c^2"),
+])
+certified = ideal.groebner_basis_certified()
+verified = sylvester.verify_rational(certified.certificate)
+assert not certified.is_affine and verified.nvars == 4
+```
+
+Acceptance by the isolated verifier establishes that the generators in the
+certificate and the basis generate the same ideal of `Q[x_1, ..., x_n]`, and
+that the basis is the reduced Gröbner basis of that ideal under grevlex.
+The verifier is the trust boundary, and it is trusted, unproven code. The
+call certifies one basis. It does not certify the heuristic driver that
+computed it. `verify_rational` returns the input list stored in the bytes,
+so compare it with your own list. `sylvester.verify` does not read v3 bytes.
+
+The certificate has two kinds. Kind 0 (`is_affine` is `False`) covers
+homogeneous generators and a homogeneous basis. Kind 1 (`is_affine` is
+`True`) covers every other input. Kind 1 also computes the basis of the
+homogenized generators, which is usually larger than the basis itself.
+
+Five outcomes stay distinct in Python:
+
+| outcome | exception |
+|---|---|
+| the verifier rejected the certificate written for the candidate on a finding that refutes it | `CertificateInvalid` (a `ValueError`) |
+| no tried prime confirmed the candidate, or the verifier rejected the computed auxiliary basis | `Inconclusive` (a `RuntimeError`) with `reason` `"primes"` and `primes`, or `reason` `"auxiliary"` and an empty `primes` |
+| the deadline or the memory limit passed | `Timeout`, `MemoryLimitExceeded` (both exhaustion) |
+| a limit of this release or a verifier cap was reached | `LimitExceeded` (a limit report), with `cap` set for a certificate cap of the writer or the verifier |
+| the crate contradicted itself, including a rejection that only a defect of the writer or the prime leg explains | `InternalDefect` |
+
+`Inconclusive` is not a refutation. The candidate can be correct and every
+tried prime unlucky, or the computed auxiliary basis can be wrong. For
+kind 1, the divisibility check at each prime runs against the auxiliary
+basis of the homogenized generators, so a wrong auxiliary basis also gives
+`reason` `"primes"`. `CertificateInvalid` shows that the candidate is not
+the reduced Gröbner basis of the ideal. Exhaustion and limit reports say
+nothing about the candidate.
 
 ## Threads and cancellation
 
@@ -311,11 +364,12 @@ also subclass `ValueError`. Budget exhaustion and structural limits subclass
 | `RingError` | a ring or a polynomial the domain rejects |
 | `ParseError` | text the ring cannot read |
 | `BasisError` | a supplied list that is not a reduced Gröbner basis |
-| `CertificateInvalid` | certificate bytes the verifier rejects |
+| `CertificateInvalid` | certificate bytes the verifier rejects, or a rational candidate whose certificate the verifier rejects on a finding that refutes it |
+| `Inconclusive` | a rational candidate that no tried prime confirmed, or whose computed auxiliary basis the verifier rejected, which is not a refutation |
 | `Timeout` | a deadline passed before the operation finished |
 | `MemoryLimitExceeded` | live data passed `memory_limit` |
 | `LimitExceeded` | a degree, exponent, monomial table, prime sequence, or verifier cap reached its bound |
-| `InternalDefect` | the crate contradicted itself |
+| `InternalDefect` | the crate contradicted itself, including a rejection that only a defect of the writer explains |
 
 `Timeout` and `MemoryLimitExceeded` subclass `BudgetExhausted`.
 `BasisError` exposes `index`, `left`, and `right`; the

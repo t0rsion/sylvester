@@ -3,7 +3,7 @@
 mod classic;
 pub(crate) mod f4;
 mod interreduce;
-mod modular;
+pub(crate) mod modular;
 mod signature;
 
 use std::fmt;
@@ -312,7 +312,7 @@ impl Default for RationalStop {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RationalOptions {
-    compute: ComputeOptions,
+    pub(crate) compute: ComputeOptions,
     stop: RationalStop,
 }
 
@@ -478,7 +478,7 @@ fn check_input_degrees(generators: &[Polynomial]) -> Result<(), RunError> {
 /// and [`ComputeError::ExponentLimit`] report an input past what this
 /// release supports, one per backend rule.
 /// [`ComputeError::TableFull`] reports an F4 run that interned more
-/// monomials than one table holds.
+/// monomials than one table holds, or a certificate pool past a `u32` index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeError {
     /// The deadline passed.
@@ -504,7 +504,8 @@ pub enum ComputeError {
         limit: u32,
     },
     /// An F4 monomial table reached the largest number of monomials it
-    /// holds, which is `u32::MAX - 1`.
+    /// holds, which is `u32::MAX - 1`. The pool of a rational certificate
+    /// raises it too, at a position that does not fit a `u32`.
     TableFull,
     /// The multimodular rational engine ran out of primes.
     ///
@@ -756,6 +757,18 @@ pub(crate) fn rational_groebner_basis(
     Ok((outcome.basis, outcome.lift))
 }
 
+/// Compute the reduced Gröbner basis over `Q` under limits a larger call
+/// shares.
+pub(crate) fn rational_groebner_basis_within(
+    ring: &PolynomialRing<Rationals>,
+    generators: &[Polynomial<Rationals>],
+    options: &RationalOptions,
+    limits: &ComputeLimits,
+) -> Result<(Vec<Polynomial<Rationals>>, ModularLift), ComputeError> {
+    let outcome = modular::groebner_basis_within(ring, generators, options, limits)?;
+    Ok((outcome.basis, outcome.lift))
+}
+
 /// Compute the reduced Gröbner basis over `Q` and report what the run did.
 ///
 /// The report carries no F4 counters. They describe one prime run, a
@@ -804,16 +817,28 @@ pub(crate) fn groebner_basis_certified(
     options: &ComputeOptions,
 ) -> Result<CertifiedGroebnerBasis, CertifyError> {
     let limits = ComputeLimits::of(options);
+    certified_with_limits(ring, generators, options.backend, &limits)
+}
 
-    let (certificate, held) = match options.backend {
-        Backend::Classic => classic_certificate(ring, generators, &limits)?,
-        Backend::F4 => f4_certificate(ring, generators, &limits)?,
+/// Run the certified path under limits a larger call shares.
+///
+/// The limits are absolute: the deadline and the memory limit cover this
+/// call and whatever else the caller holds them for.
+pub(crate) fn certified_with_limits(
+    ring: &PolynomialRing,
+    generators: &[Polynomial],
+    backend: Backend,
+    limits: &ComputeLimits,
+) -> Result<CertifiedGroebnerBasis, CertifyError> {
+    let (certificate, held) = match backend {
+        Backend::Classic => classic_certificate(ring, generators, limits)?,
+        Backend::F4 => f4_certificate(ring, generators, limits)?,
     };
     if let Some(stop) = limits.stop() {
         return Err(CertifyError::WriterExhausted(stop.reported()));
     }
 
-    let verifier = verifier_limits(certificate.len(), held, ring.nvars(), &limits);
+    let verifier = verifier_limits(certificate.len(), held, ring.nvars(), limits);
     let verified = verify::verify_with_limits(&certificate, &verifier)?;
 
     // The verifier proves the certificate consistent with the input the
@@ -932,6 +957,7 @@ pub(crate) fn verifier_limits(
             // The work cap is a guard against hostile bytes. These bytes
             // come from this process, and the deadline bounds the time.
             max_work_units: u64::MAX,
+            max_coefficient_bytes: defaults.max_coefficient_bytes,
             deadline,
             cancellation,
         };
@@ -961,6 +987,7 @@ pub(crate) fn verifier_limits(
         max_total_division_steps: slots,
         max_live_bytes: left.max(term_bytes),
         max_work_units: u64::MAX,
+        max_coefficient_bytes: defaults.max_coefficient_bytes,
         deadline,
         cancellation,
     }

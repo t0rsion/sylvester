@@ -1,0 +1,4 @@
+# vars: x, y
+# coefficients: rationals
+2*x^2 + y - 1
+3*x*y - 2

@@ -2,8 +2,8 @@
 
 `sylv`, the command line interface of the `sylvester` crate. It computes
 reduced Gröbner bases under grevlex, over a prime field or over the
-rational numbers. It also certifies a prime-field basis, checks certificate
-bytes with the independent verifier, reduces a polynomial modulo a basis,
+rational numbers. It also certifies a basis, checks certificate bytes with
+the independent verifier, reduces a polynomial modulo a basis,
 inspects finite quotient algebras, and reads the Hilbert series and the Krull
 dimension of a basis.
 
@@ -26,6 +26,8 @@ sylv gb cyclic-7.ms
 sylv gb system.syl --modulus 1073741827 --backend classic --threads 8
 sylv gb system.text --rationals --stop contains-input --extra-primes 3
 sylv certify system.ms --certificate system.cert
+sylv certify system.text --rationals --certificate system.cert
+sylv certify system.text --rationals --basis basis.text
 sylv verify system.cert
 sylv normal-form --basis basis.text --poly "x^2*y - 1"
 sylv member --basis basis.text --poly-file f.text
@@ -101,8 +103,10 @@ usage error rather than a guess.
 - `json`, a `sylv-result-v1` computation record. It stores the ring, original
   input, basis, an untrusted provenance claim, and optional certificate bytes.
   `gb` writes this format with `--out-format json`; loading it does not trust
-  the claim or certificate. `verify` rechecks an attached prime-field
-  certificate and matches its full input and basis before accepting it.
+  the claim or certificate. `verify` rechecks an attached certificate and
+  matches its full input and basis before accepting it. A prime-field record
+  holds a `sylv-gb-cert-v1` or `sylv-gb-cert-v2` certificate. A rational
+  record holds a `sylv-gb-cert-v3` certificate.
 
 `hilbert` and `dim` write their own schema: a `series:` line with the
 numerator coefficients low degree first, a `denominator_power:` line, a
@@ -128,13 +132,61 @@ When no source names any, the variables are `x1 .. xn`.
 ## Certificates
 
 `sylv certify` runs the backend, writes a certificate for the run, and
-returns the basis the verifier accepted, decoded from those bytes. The
-format follows the backend: the classic backend writes `sylv-gb-cert-v1`
-and F4 writes `sylv-gb-cert-v2`. There is no certified path over `Q`, so
-`--certified` there is a usage error.
+returns the basis the verifier accepted, decoded from those bytes. Over a
+prime field the format follows the backend: the classic backend writes
+`sylv-gb-cert-v1` and F4 writes `sylv-gb-cert-v2`.
 
-`sylv verify` reads bytes it did not produce and loads no engine.
-`--max-bytes` applies before the file is read. A certificate carries no
+Over `Q`, `certify` runs the multimodular driver and then certifies its
+basis. It writes `sylv-gb-cert-v3` bytes with `--certificate PATH`.
+`gb --certified` takes the same path. The driver stays a heuristic. The
+certificate is what establishes the result. An accepted certificate
+establishes that the input list in the certificate and the basis generate
+the same ideal over `Q`, and that the basis is the reduced Gröbner basis of
+that ideal under grevlex. Standard error states whether the input was
+homogeneous or affine. An affine input is certified through homogenization.
+`--backend` applies to the prime-field runs the driver makes, and `--stop`
+and `--extra-primes` apply to the driver.
+
+`sylv certify --basis FILE` certifies a basis you supply instead of
+computing one. It reads FILE in the format of `--basis-format`, or the
+format its extension names, as `normal-form` does. The basis must pass the
+checks of `GroebnerBasis::from_polynomials`: monic, interreduced, sorted, and
+closed under S-polynomials. `--basis` applies over `Q` only. Six outcomes
+beyond success are possible.
+
+- The verifier rejects the certificate on a finding that refutes the
+  candidate (exit code 1). The basis is not the reduced Gröbner basis of the
+  ideal of the input.
+- The verifier rejects the certificate on a finding that only a defect of
+  sylvester explains (exit code 4). It says nothing about the basis.
+- No tried prime confirms the basis (exit code 6). The result is
+  inconclusive. It does not show that the basis is wrong, and it does not
+  show that it is right. For an affine input, the divisibility check at each
+  prime runs against the auxiliary basis `H` of the homogenized generators,
+  so a wrong `H` gives the same result.
+- The verifier rejects the auxiliary basis `H` that the driver computed for
+  an affine input (exit code 6). The result is inconclusive. It does not
+  show that the basis is wrong.
+- The multimodular driver walks the whole prime sequence without stopping
+  (`PrimesExhausted`), or a degree or exponent passes the width of one
+  exponent (`DegreeLimit`, `ExponentLimit`) (exit code 3). These are limit
+  reports and say nothing about the basis.
+- A time or memory limit stops the run (exit code 3). The message says
+  which one. Neither limit says anything about the basis.
+
+`--check-equality` does not apply with `--certified`.
+
+`sylv verify` reads bytes it did not produce and loads no engine. It reads
+a `sylv-gb-cert-v3` certificate by its first seven bytes, `SYLVQB` and
+format 3. It runs the rational verifier with the same `--max-bytes`,
+`--max-work-units`, and `--timeout` limits, prints the basis, and states on standard error what
+acceptance establishes, whether the input is homogeneous or affine, and the
+prime of the certificate. The input list belongs to the certificate, so
+compare it with your system. `--max-bytes` applies before the file is read.
+A large certificate can pass the default work cap; the verifier then stops
+with exit code 3 and no verdict, and a larger `--max-work-units` lets it
+finish.
+A certificate carries no
 variable names, so the basis prints under the synthetic names `x1 .. xn`,
 and the notice about that goes to standard error, where it cannot corrupt
 the output for the next tool. A JSON computation record carries variable names;
@@ -145,11 +197,12 @@ the output for the next tool. A JSON computation record carries variable names;
 | code | meaning |
 |---|---|
 | 0 | success |
-| 1 | the verifier rejected untrusted certificate bytes |
+| 1 | the verifier rejected untrusted certificate bytes, or rejected a certificate on a finding that refutes the candidate |
 | 2 | usage, input, or an operation the domain does not offer |
 | 3 | a resource or structural limit: a deadline, a memory limit, a verifier cap |
-| 4 | a defect in this crate: a certificate its own verifier rejected |
+| 4 | a defect in this crate: a certificate its own verifier rejected on a finding that no candidate explains |
 | 5 | a file that cannot be read or written, or a broken pipe |
+| 6 | an inconclusive result: certification over `Q` neither confirmed nor refuted the candidate |
 
 A reader that closes the pipe, as `sylv gb system.ms | head` does, stops
 the command with code 5 and no message on standard error. Every other fault
