@@ -36,6 +36,22 @@ fn write_certificate(ring: &PolynomialRing, input: &[Polynomial]) -> (Vec<u8>, V
 }
 
 #[test]
+fn the_recorder_passes_the_engine_deadline_to_the_writer() {
+    use std::time::{Duration, Instant};
+
+    let ring = ring();
+    let input = polys(&ring, &["x^2*y", "x*y^2"]);
+    let limits = ComputeLimits {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..ComputeLimits::default()
+    };
+    let mut recorder = Recorder::new(&ring, &input, &limits);
+    solve_recorded(&ring, &input, &limits, &mut recorder).unwrap();
+    let (_, budget) = recorder.finish().unwrap();
+    assert_eq!(budget.limits.deadline, limits.deadline);
+}
+
+#[test]
 fn division_reports_tail_exponent_overflow() {
     let ring = ring();
     let input = ring.parse_polynomial("x^65535*y").expect("the input fits");

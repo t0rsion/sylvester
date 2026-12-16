@@ -19,6 +19,18 @@ in-process times. The [CLI comparison](records/2026-12-13-cli/REPORT.md)
 includes startup and output. The [paired timings](records/2026-12-13-paired/REPORT.md)
 compare two Sylvester builds.
 
+For the December CLI comparison and F4 gate, use source commit
+`4d9ac4a6c0411128e5c95049cbf564703e38222e`. It matches every entry in
+`records/2026-12-13-cli/candidate.sha256`. Later tests change the file
+hashes of `src/compute/mod.rs` and `src/cert/v2/tests.rs`. To check the measured
+sources from a clone with that commit, run from the repository root.
+
+```sh
+work=$(mktemp -d)
+git archive 4d9ac4a6c0411128e5c95049cbf564703e38222e | tar xf - -C "$work"
+(cd "$work" && sha256sum --quiet -c benchmarks/gb-comparison/records/2026-12-13-cli/candidate.sha256)
+```
+
 The September [comparison](REPORT.md) has scalar cells in `results.csv`
 and commands, counters, and complete bases in `results.json.zst`.
 

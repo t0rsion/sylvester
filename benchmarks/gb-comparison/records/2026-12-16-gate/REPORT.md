@@ -29,13 +29,13 @@ address space limit from `prlimit`. The host lacked a working user
 systemd bus for a group memory limit. Other jobs could use the same cores.
 
 The [source hashes](../2026-12-13-cli/candidate.sha256) cover the library.
+The [replay instructions](../../README.md) identify the matching commit.
 The compressed record contains the runner, parser, and driver hashes,
 the commands, and the complete bases. To check it from the repository root,
 run these commands in Bash.
 
 ```sh
 set -euo pipefail
-sha256sum --quiet -c benchmarks/gb-comparison/records/2026-12-13-cli/candidate.sha256
 cd benchmarks/gb-comparison
 (cd records/2026-12-16-gate && sha256sum -c SHA256SUMS)
 zstdcat records/2026-12-16-gate/results.json.zst | python3 -c '

@@ -1301,44 +1301,33 @@ mod tests {
         }
     }
 
-    /// The certified path takes one instant and the engine, the writer,
-    /// and the verifier hold to it. A writer that took the timeout again
-    /// would run for the whole of it after the engine had already spent
-    /// part of it.
     #[test]
-    fn one_deadline_covers_the_engine_the_writer_and_the_verifier() {
-        let ring = wide_ring(6);
-        let system = cyclic(&ring, 6);
-        let options = ComputeOptions::new().backend(Backend::F4).threads(1);
+    fn each_certification_stage_stops_at_a_spent_deadline() {
+        let ring = wide_ring(3);
+        let input = cyclic(&ring, 3);
+        let (bytes, held) = f4_certificate(&ring, &input, &ComputeLimits::default()).unwrap();
+        verify::verify(&bytes).expect("the certificate passes without a deadline");
 
-        let start = Instant::now();
-        groebner_basis(&ring, &system, &options).expect("no budget stops it");
-        let engine = start.elapsed();
-        let ideal = ring.ideal(system).unwrap();
-
-        // Halves of the engine time, so the first deadline the engine
-        // fits inside leaves the writer, which costs several times more,
-        // without the time to finish.
-        for halves in [3, 4, 6] {
-            let timeout = engine * halves / 2;
-            let start = Instant::now();
-            let stopped = groebner_basis_certified(&ideal, &options.clone().timeout(timeout));
-            let elapsed = start.elapsed();
-            match stopped {
-                // The engine spent the deadline itself on this run. A
-                // longer one leaves it to the writer.
-                Err(CertifyError::Engine(ComputeError::Timeout)) => continue,
-                Err(CertifyError::WriterExhausted(ComputeError::Timeout))
-                | Err(CertifyError::VerifierExhausted(_)) => {
-                    assert!(
-                        elapsed < timeout + engine / 2,
-                        "the whole call stops at one deadline: {elapsed:?} against {timeout:?}"
-                    );
-                    return;
-                }
-                other => panic!("the deadline must stop the writer, not {other:?}"),
-            }
-        }
-        panic!("no deadline left the engine time and the writer none");
+        // A scheduler pause can delay any poll past the deadline.
+        let ideal = ring.ideal(input).unwrap();
+        let options = ComputeOptions::new()
+            .backend(Backend::F4)
+            .timeout(Duration::ZERO);
+        let limits = ComputeLimits::of(&options);
+        assert_eq!(
+            ideal.groebner_basis_certified(options),
+            Err(CertifyError::Engine(ComputeError::Timeout))
+        );
+        let recorder = cert::v2::Recorder::new(&ring, &[], &limits);
+        assert_eq!(
+            cert::v2::assemble(&ring, &[], &[], recorder),
+            Err(CertifyError::WriterExhausted(ComputeError::Timeout))
+        );
+        let caps = verifier_limits(bytes.len(), held, ring.nvars(), &limits);
+        assert_eq!(caps.deadline, limits.deadline);
+        assert_eq!(
+            verify::verify_with_limits(&bytes, &caps),
+            Err(verify::VerifyError::DeadlineExceeded)
+        );
     }
 }
