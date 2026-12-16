@@ -45,17 +45,24 @@ fn run(args: &[&str], input: Option<&[u8]>) -> Run {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the binary starts");
-    if let Some(bytes) = input {
+    let write = input.map(|bytes| {
         child
             .stdin
             .take()
             .expect("a pipe on standard input")
             .write_all(bytes)
-            .expect("the binary reads standard input");
-    }
+    });
     let output = child.wait_with_output().expect("the binary exits");
+    let code = output.status.code().expect("the binary exits with a code");
+    // A usage error can close the pipe before the parent writes to it.
+    if let Some(Err(error)) = write {
+        assert!(
+            code == 2 && error.kind() == std::io::ErrorKind::BrokenPipe,
+            "stdin write failed with exit code {code}: {error}"
+        );
+    }
     Run {
-        code: output.status.code().expect("the binary exits with a code"),
+        code,
         out: String::from_utf8(output.stdout).expect("UTF-8 on standard output"),
         err: String::from_utf8(output.stderr).expect("UTF-8 on standard error"),
     }
