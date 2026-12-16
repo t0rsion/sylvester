@@ -128,7 +128,7 @@ development build. Its commit `d4cb30e` is the baseline for the
   state while comparing the ordered lists. Python workers retain immutable
   byte inputs while the GIL is released.
 
-## 0.5.0 (2026-11-26)
+## 0.5.0 (development build, 2026-11-26)
 
 Certified rational bases: the `sylv-gb-cert-v3` certificate, its isolated
 verifier, and certification in the library, the command line, and the

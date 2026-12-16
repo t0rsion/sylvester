@@ -321,6 +321,6 @@ The design does not claim:
 - equality between the memory estimate and process RSS;
 - performance outside the recorded benchmark;
 - stable API compatibility;
-- rational coefficients or rational certificates;
+- direct F4 elimination over rational coefficients;
 - configurable monomial orders;
 - GPU or distributed execution.

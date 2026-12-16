@@ -402,8 +402,8 @@ oracle over five prime fields. The release suite adds 166,375 exhaustive
 systems over \(\mathbb F_2\), 1,000 degree-reversal systems over
 \(\mathbb F_3\), and an `eco-8` F4-to-classic comparison.
 
-The [one-thread F4 comparison][comparison-record] times Sylvester and
-msolve in process over a prime field. The [earlier comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md)
+The [one-thread F4 comparison][comparison-record] reports in-process
+times for Sylvester and msolve over a prime field. The [earlier comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md)
 also includes Singular, Macaulay2, and Groebner.jl. Timings apply only
 to the recorded machine, versions, inputs, and limits.
 
@@ -415,8 +415,9 @@ distinguishes library timings from full CLI runs and lists the output checks.
 The [CLI comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-cli/REPORT.md)
 times Sylvester, msolve, and Singular from process startup through basis
 output. It compares the complete normalized bases on each input.
-Over the rationals, the default CLI check establishes that the output
-ideal contains the input ideal. Equality requires a separate check.
+Over the rationals, the default CLI check establishes that the output is
+the reduced Gröbner basis of an ideal containing the input ideal.
+Equality requires a separate check.
 
 ## Build
 
