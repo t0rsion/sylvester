@@ -7,6 +7,16 @@ use std::mem::size_of;
 
 use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField};
 
+/// The polynomial slots and their owned storage. A borrowed slice charges
+/// its length. An owned buffer charges its capacity.
+pub(crate) fn polynomial_bytes<D: Domain>(polys: &[Polynomial<D>], capacity: usize) -> usize {
+    let slots = size_of::<Polynomial<D>>().saturating_mul(capacity);
+    polys
+        .iter()
+        .map(Polynomial::retained_bytes)
+        .fold(slots, usize::saturating_add)
+}
+
 /// The exponent vector of a monomial.
 ///
 /// A ring with more than [`INLINE_VARIABLES`] variables still works: the
@@ -24,13 +34,13 @@ const INLINE_VARIABLES: usize = 11;
 /// `size_of::<Term>()` already counts.
 ///
 /// A ring of at most [`INLINE_VARIABLES`] variables holds every exponent
-/// vector inline, so the heap cost is zero. Past that width, `Exps` spills
-/// to the heap and allocates space for all `nvars` exponents there, so a
-/// memory count that only reads `size_of::<Term>()` misses this every
-/// time.
+/// vector inline, so the heap cost is zero. Past that width, collecting
+/// exponents or cloning a monomial rounds the capacity up to a power of
+/// two. The estimate also covers the constructors that allocate exactly
+/// `nvars` exponents.
 pub(crate) fn heap_exps_bytes(nvars: usize) -> usize {
     if nvars > INLINE_VARIABLES {
-        nvars * size_of::<u16>()
+        nvars.next_power_of_two() * size_of::<u16>()
     } else {
         0
     }
@@ -69,6 +79,16 @@ impl Monomial {
         self.exps.len()
     }
 
+    pub(crate) fn cmp_same_degree(left: &[u16], right: &[u16]) -> Ordering {
+        for (&a, &b) in left.iter().zip(right).rev() {
+            match a.cmp(&b) {
+                Ordering::Equal => continue,
+                ord => return ord.reverse(),
+            }
+        }
+        Ordering::Equal
+    }
+
     pub(crate) fn divides(&self, other: &Self) -> bool {
         debug_assert_eq!(self.nvars(), other.nvars(), "monomials must share nvars");
         // A divisor has the smaller degree, and most candidates fail here.
@@ -76,22 +96,8 @@ impl Monomial {
     }
 
     pub(crate) fn mul(&self, other: &Self) -> Self {
-        debug_assert_eq!(self.nvars(), other.nvars(), "monomials must share nvars");
-        let exps = self
-            .exps
-            .iter()
-            .zip(&other.exps)
-            // The engines check every critical pair's lcm against
-            // compute::DEGREE_LIMIT before they build a product from it, so
-            // this addition never overflows a u16 on a path that check
-            // guards. The expect documents that invariant; it is not a
-            // check a caller can trigger.
-            .map(|(&a, &b)| a.checked_add(b).expect("monomial exponent overflow"))
-            .collect();
-        Monomial {
-            exps,
-            deg: self.deg + other.deg,
-        }
+        // The critical pair degree bound covers the product.
+        self.checked_mul(other).expect("monomial exponent overflow")
     }
 
     /// Return `self * other`, or report an exponent past the width of a
@@ -199,18 +205,9 @@ pub(crate) struct ExponentOverflow;
 impl Ord for Monomial {
     fn cmp(&self, other: &Self) -> Ordering {
         debug_assert_eq!(self.nvars(), other.nvars(), "monomials must share nvars");
-        match self.deg.cmp(&other.deg) {
-            Ordering::Equal => {
-                for (&a, &b) in self.exps.iter().zip(&other.exps).rev() {
-                    match a.cmp(&b) {
-                        Ordering::Equal => continue,
-                        ord => return ord.reverse(),
-                    }
-                }
-                Ordering::Equal
-            }
-            ord => ord,
-        }
+        self.deg
+            .cmp(&other.deg)
+            .then_with(|| Self::cmp_same_degree(&self.exps, &other.exps))
     }
 }
 
@@ -437,43 +434,14 @@ impl<D: Domain> Polynomial<D> {
     }
 
     pub(crate) fn add(&self, other: &Self, ops: &D::Ops) -> Self {
-        self.check_operand(other, ops);
-        let mut out: Vec<Term<D>> = Vec::with_capacity(self.terms.len() + other.terms.len());
-
-        let mut i = 0usize;
-        let mut j = 0usize;
-
-        while i < self.terms.len() && j < other.terms.len() {
-            let a = &self.terms[i];
-            let b = &other.terms[j];
-            match a.mono.cmp(&b.mono) {
-                Ordering::Less => {
-                    out.push(a.clone());
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    out.push(b.clone());
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    if let Some(coeff) = ops.add(&a.coeff, &b.coeff) {
-                        out.push(Term {
-                            coeff,
-                            mono: a.mono.clone(),
-                        });
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-
-        out.extend(self.terms[i..].iter().cloned());
-        out.extend(other.terms[j..].iter().cloned());
-        self.with_terms(out)
+        self.combine::<false>(other, ops)
     }
 
     pub(crate) fn sub(&self, other: &Self, ops: &D::Ops) -> Self {
+        self.combine::<true>(other, ops)
+    }
+
+    fn combine<const SUBTRACT: bool>(&self, other: &Self, ops: &D::Ops) -> Self {
         self.check_operand(other, ops);
         let mut out: Vec<Term<D>> = Vec::with_capacity(self.terms.len() + other.terms.len());
 
@@ -489,14 +457,16 @@ impl<D: Domain> Polynomial<D> {
                     i += 1;
                 }
                 Ordering::Greater => {
-                    out.push(Term {
-                        coeff: ops.neg(&b.coeff),
-                        mono: b.mono.clone(),
-                    });
+                    out.push(Self::signed_term(b, SUBTRACT, ops));
                     j += 1;
                 }
                 Ordering::Equal => {
-                    if let Some(coeff) = ops.sub(&a.coeff, &b.coeff) {
+                    let coeff = if SUBTRACT {
+                        ops.sub(&a.coeff, &b.coeff)
+                    } else {
+                        ops.add(&a.coeff, &b.coeff)
+                    };
+                    if let Some(coeff) = coeff {
                         out.push(Term {
                             coeff,
                             mono: a.mono.clone(),
@@ -509,12 +479,25 @@ impl<D: Domain> Polynomial<D> {
         }
 
         out.extend(self.terms[i..].iter().cloned());
-        out.extend(other.terms[j..].iter().map(|term| Term {
-            coeff: ops.neg(&term.coeff),
-            mono: term.mono.clone(),
-        }));
+        out.extend(
+            other.terms[j..]
+                .iter()
+                .map(|term| Self::signed_term(term, SUBTRACT, ops)),
+        );
 
         self.with_terms(out)
+    }
+
+    fn signed_term(term: &Term<D>, negate: bool, ops: &D::Ops) -> Term<D> {
+        let coeff = if negate {
+            ops.neg(&term.coeff)
+        } else {
+            term.coeff.clone()
+        };
+        Term {
+            coeff,
+            mono: term.mono.clone(),
+        }
     }
 
     /// Return `c * m * self`, for a nonzero `c`.
@@ -593,75 +576,6 @@ impl<D: Domain> Polynomial<D> {
         Ok(self.with_terms(terms))
     }
 
-    /// Return `self - c * m * other`, for a nonzero `c`.
-    ///
-    /// The multiplication is unchecked, as in
-    /// [`Polynomial::scale_monomial`]. A caller without a degree bound
-    /// takes [`Polynomial::sub_scaled_checked`].
-    pub(crate) fn sub_scaled(
-        &self,
-        other: &Self,
-        c: &D::Coeff,
-        m: &Monomial,
-        ops: &D::Ops,
-    ) -> Self {
-        self.check_operand(other, ops);
-        if other.is_zero() {
-            return self.clone();
-        }
-
-        let mut out: Vec<Term<D>> = Vec::with_capacity(self.terms.len() + other.terms.len());
-
-        let mut i = 0usize;
-        let mut j = 0usize;
-        // The multiple of the term at `j`, held across the iterations that
-        // advance `i` only.
-        let mut b_mono: Option<Monomial> = None;
-
-        while i < self.terms.len() && j < other.terms.len() {
-            let a = &self.terms[i];
-            let b0 = &other.terms[j];
-            if b_mono.is_none() {
-                b_mono = Some(b0.mono.mul(m));
-            }
-            let ord = a.mono.cmp(b_mono.as_ref().expect("the multiple is held"));
-            match ord {
-                Ordering::Less => {
-                    out.push(a.clone());
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    let coeff = ops.neg(&ops.mul(&b0.coeff, c));
-                    let mono = b_mono.take().expect("the multiple is held");
-                    out.push(Term { coeff, mono });
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    let scaled = ops.mul(&b0.coeff, c);
-                    // The monomials are equal, so the held multiple is
-                    // a.mono.
-                    let mono = b_mono.take().expect("the multiple is held");
-                    if let Some(coeff) = ops.sub(&a.coeff, &scaled) {
-                        out.push(Term { coeff, mono });
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-
-        out.extend(self.terms[i..].iter().cloned());
-        while j < other.terms.len() {
-            let b0 = &other.terms[j];
-            let coeff = ops.neg(&ops.mul(&b0.coeff, c));
-            let mono = b_mono.take().unwrap_or_else(|| b0.mono.mul(m));
-            out.push(Term { coeff, mono });
-            j += 1;
-        }
-
-        self.with_terms(out)
-    }
-
     /// The bytes `self - c * m * other` holds at most, before the
     /// subtraction runs.
     ///
@@ -690,68 +604,74 @@ impl<D: Domain> Polynomial<D> {
             .saturating_add(heap_exps_bytes(self.ring.nvars()))
     }
 
-    /// Return `self - c * m * other`, or report an exponent past the
-    /// width.
-    ///
-    /// This is [`Polynomial::sub_scaled`] with every product checked. The
-    /// multiplier reaches every term of `other`, so a product past the
-    /// width can appear in the tail while both leading monomials fit.
-    pub(crate) fn sub_scaled_checked(
-        &self,
+    /// Subtract a multiple whose leading term equals the current lead.
+    pub(crate) fn cancel_lead(
+        &mut self,
+        divisor: &Self,
+        multiple: &Term<D>,
+    ) -> Result<(), ExponentOverflow> {
+        self.cancel_term(self.terms.len() - 1, divisor, multiple, &mut Vec::new())
+    }
+
+    /// The leading term of the multiple cancels the term at `index`.
+    /// A binomial's tail fits in the slot freed by the cancellation.
+    pub(crate) fn cancel_term(
+        &mut self,
+        index: usize,
+        divisor: &Self,
+        multiple: &Term<D>,
+        scratch: &mut Vec<Term<D>>,
+    ) -> Result<(), ExponentOverflow> {
+        let ops = divisor.ring.ops();
+        self.check_operand(divisor, ops);
+        match divisor.terms.as_slice() {
+            [_] => {
+                self.terms.remove(index);
+            }
+            [tail, _] => {
+                let mono = tail.mono.checked_mul(&multiple.mono)?;
+                let coeff = ops.neg(&ops.mul(&tail.coeff, &multiple.coeff));
+                self.terms.remove(index);
+                self.push_term(Term { coeff, mono }, ops);
+            }
+            _ => self.sub_scaled_assign(divisor, &multiple.coeff, &multiple.mono, ops, scratch)?,
+        }
+        Ok(())
+    }
+
+    /// Apply `self -= c * m * other` and leave the old buffer in `scratch`.
+    /// The caller discards both buffers on exponent overflow.
+    pub(crate) fn sub_scaled_assign(
+        &mut self,
         other: &Self,
         c: &D::Coeff,
         m: &Monomial,
         ops: &D::Ops,
-    ) -> Result<Self, ExponentOverflow> {
+        scratch: &mut Vec<Term<D>>,
+    ) -> Result<(), ExponentOverflow> {
         self.check_operand(other, ops);
-        if other.is_zero() {
-            return Ok(self.clone());
-        }
-
-        let mut out: Vec<Term<D>> = Vec::with_capacity(self.terms.len() + other.terms.len());
-
-        let mut i = 0usize;
-        let mut j = 0usize;
-        // The multiple of the term at `j`, held across the iterations that
-        // advance `i` only.
-        let mut b_mono: Option<Monomial> = None;
-
-        while i < self.terms.len() && j < other.terms.len() {
-            let a = &self.terms[i];
-            let b0 = &other.terms[j];
-            if b_mono.is_none() {
-                b_mono = Some(b0.mono.checked_mul(m)?);
+        debug_assert!(scratch.is_empty());
+        scratch.reserve_exact(self.terms.len().saturating_add(other.terms.len()));
+        let mut source = self.terms.drain(..);
+        for term in &other.terms {
+            let mono = term.mono.checked_mul(m)?;
+            while source.as_slice().first().is_some_and(|a| a.mono < mono) {
+                scratch.push(source.next().expect("the smaller term exists"));
             }
-            let ord = a.mono.cmp(b_mono.as_ref().expect("the multiple is held"));
-            match ord {
-                Ordering::Less => {
-                    out.push(a.clone());
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    let coeff = ops.neg(&ops.mul(&b0.coeff, c));
-                    let mono = b_mono.take().expect("the multiple is held");
-                    out.push(Term { coeff, mono });
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    let scaled = ops.mul(&b0.coeff, c);
-                    // The monomials are equal, so the held multiple is
-                    // a.mono.
-                    let mono = b_mono.take().expect("the multiple is held");
-                    if let Some(coeff) = ops.sub(&a.coeff, &scaled) {
-                        out.push(Term { coeff, mono });
-                    }
-                    i += 1;
-                    j += 1;
-                }
+            let scaled = ops.mul(&term.coeff, c);
+            let coeff = if source.as_slice().first().is_some_and(|a| a.mono == mono) {
+                let a = source.next().expect("the matching term exists");
+                ops.sub(&a.coeff, &scaled)
+            } else {
+                Some(ops.neg(&scaled))
+            };
+            if let Some(coeff) = coeff {
+                scratch.push(Term { coeff, mono });
             }
         }
-
-        out.extend(self.terms[i..].iter().cloned());
-        append_scaled_tail(&mut out, &other.terms, j, b_mono, c, m, ops)?;
-
-        Ok(self.with_terms(out))
+        scratch.extend(source);
+        std::mem::swap(&mut self.terms, scratch);
+        Ok(())
     }
 
     pub(crate) fn make_monic(&self, ops: &D::Ops) -> Self {
@@ -773,74 +693,6 @@ impl<D: Domain> Polynomial<D> {
         self.with_terms(terms)
     }
 
-    #[cfg(test)]
-    pub(crate) fn normal_form(&self, reducers: &[Polynomial<D>], ops: &D::Ops) -> Self {
-        let reducers: Vec<&Polynomial<D>> = reducers.iter().collect();
-        self.normal_form_refs(&reducers, ops)
-    }
-
-    pub(crate) fn normal_form_refs(&self, reducers: &[&Polynomial<D>], ops: &D::Ops) -> Self {
-        let mut poly = self.clone();
-        // The remainder grows by the largest term left, so it is built
-        // descending and turned around once.
-        let mut remainder: Vec<Term<D>> = Vec::new();
-
-        while let Some(lt_p) = poly.lt().cloned() {
-            let mut reduced = false;
-
-            for g in reducers {
-                let Some(lt_g) = g.lt() else { continue };
-                if lt_g.mono.divides(&lt_p.mono) {
-                    let m = lt_p
-                        .mono
-                        .quotient(&lt_g.mono)
-                        // divides() implies a quotient exists.
-                        .expect("divides() implies quotient()");
-                    let scale = divide_coefficients::<D>(ops, &lt_p.coeff, &lt_g.coeff);
-                    poly = poly.sub_scaled(g, &scale, &m, ops);
-                    reduced = true;
-                    break;
-                }
-            }
-
-            if !reduced {
-                let term = poly
-                    .pop_lt()
-                    // lt_p was Some, so poly is non-empty here.
-                    .expect("polynomial should not be empty");
-                remainder.push(term);
-            }
-        }
-
-        remainder.reverse();
-        Polynomial::from_sorted_terms(self.ring.clone(), remainder)
-    }
-
-    /// Return the S-polynomial of `self` and `other`.
-    ///
-    /// The multiplication is unchecked, as in
-    /// [`Polynomial::scale_monomial`]. A caller without a degree bound
-    /// takes [`Polynomial::s_polynomial_checked`].
-    pub(crate) fn s_polynomial(&self, other: &Self, ops: &D::Ops) -> Self {
-        self.check_operand(other, ops);
-        if self.is_zero() || other.is_zero() {
-            return self.zero_like();
-        }
-        // both polynomials are non-zero here.
-        let lt_f = self.lt().expect("non-zero polynomial must have lt");
-        // both polynomials are non-zero here.
-        let lt_g = other.lt().expect("non-zero polynomial must have lt");
-        let lcm = lt_f.mono.lcm(&lt_g.mono);
-
-        // lcm is a multiple of lt_f.mono.
-        let m_f = lcm.quotient(&lt_f.mono).expect("lm(f) divides lcm");
-        // lcm is a multiple of lt_g.mono.
-        let m_g = lcm.quotient(&lt_g.mono).expect("lm(g) divides lcm");
-
-        let f_scaled = self.scale_monomial(&lt_g.coeff, &m_f, ops);
-        let g_scaled = other.scale_monomial(&lt_f.coeff, &m_g, ops);
-        f_scaled.sub(&g_scaled, ops)
-    }
     /// Return the S-polynomial of `self` and `other`, or report an
     /// exponent past the width.
     ///
@@ -883,38 +735,6 @@ pub(crate) fn divide_coefficients<D: Domain>(ops: &D::Ops, a: &D::Coeff, b: &D::
     } else {
         ops.mul(a, &ops.inv(b))
     }
-}
-
-fn append_scaled_tail<D: Domain>(
-    out: &mut Vec<Term<D>>,
-    terms: &[Term<D>],
-    mut start: usize,
-    held: Option<Monomial>,
-    c: &D::Coeff,
-    m: &Monomial,
-    ops: &D::Ops,
-) -> Result<(), ExponentOverflow> {
-    if let Some(mono) = held {
-        push_negated_scaled(out, &terms[start], c, mono, ops);
-        start += 1;
-    }
-    for term in &terms[start..] {
-        push_negated_scaled(out, term, c, term.mono.checked_mul(m)?, ops);
-    }
-    Ok(())
-}
-
-fn push_negated_scaled<D: Domain>(
-    out: &mut Vec<Term<D>>,
-    term: &Term<D>,
-    c: &D::Coeff,
-    mono: Monomial,
-    ops: &D::Ops,
-) {
-    out.push(Term {
-        coeff: ops.neg(&ops.mul(&term.coeff, c)),
-        mono,
-    });
 }
 
 fn write_term<D: Domain>(
@@ -1003,6 +823,23 @@ mod tests {
     }
 
     #[test]
+    fn the_exponent_estimate_covers_spilled_monomials_and_their_clones() {
+        for width in [INLINE_VARIABLES, INLINE_VARIABLES + 1, 16, 17, 255, 256] {
+            let source = mono(&vec![2; width]);
+            let divisor = mono(&vec![1; width]);
+            let quotient = source.quotient(&divisor).unwrap();
+            for value in [&source, &source.clone(), &quotient] {
+                let bytes = if value.exps.spilled() {
+                    value.exps.capacity() * size_of::<u16>()
+                } else {
+                    0
+                };
+                assert!(heap_exps_bytes(width) >= bytes);
+            }
+        }
+    }
+
+    #[test]
     fn grevlex_orders_by_degree_then_reverse_lex() {
         assert!(mono(&[3, 0]) > mono(&[0, 2]));
         assert!(mono(&[2, 0]) > mono(&[1, 1]));
@@ -1049,7 +886,8 @@ mod tests {
             .expect("fits");
         let one = Felt::new(1, 7);
         assert_eq!(
-            f.sub_scaled_checked(&g, &one, &mono(&[0, 1]), ring.ops()),
+            f.clone()
+                .sub_scaled_assign(&g, &one, &mono(&[0, 1]), ring.ops(), &mut Vec::new()),
             Err(ExponentOverflow)
         );
         assert_eq!(
@@ -1092,7 +930,15 @@ mod tests {
         let ring = ring();
         let f = ring.polynomial([(2, [2, 0]), (1, [0, 0])]).expect("fits");
         let g = ring.polynomial([(1, [1, 0]), (1, [0, 0])]).expect("fits");
-        let out = f.sub_scaled(&g, &Felt::new(2, 7), &mono(&[1, 0]), ring.ops());
+        let mut out = f;
+        out.sub_scaled_assign(
+            &g,
+            &Felt::new(2, 7),
+            &mono(&[1, 0]),
+            ring.ops(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(lead(&out), Some((5, [1u16, 0].as_slice())));
     }
 
@@ -1103,7 +949,9 @@ mod tests {
             .polynomial([(1, [2, 0]), (2, [1, 0]), (3, [0, 0])])
             .expect("fits");
         let g = ring.polynomial([(1, [1, 0])]).expect("fits");
-        let r = f.normal_form(&[g], ring.ops());
+        let r =
+            crate::normal_form::normal_form(&[g], &f, &crate::compute::ComputeLimits::default())
+                .unwrap();
         assert_eq!(r.terms.len(), 1);
         assert_eq!(lead(&r), Some((3, [0u16, 0].as_slice())));
     }
@@ -1113,7 +961,7 @@ mod tests {
         let ring = ring();
         let f = ring.polynomial([(2, [2, 0]), (1, [0, 0])]).expect("fits");
         let g = ring.polynomial([(3, [1, 1])]).expect("fits");
-        let s = f.s_polynomial(&g, ring.ops());
+        let s = f.s_polynomial_checked(&g, ring.ops()).unwrap();
         assert!(s.terms.iter().all(|t| t.mono != mono(&[2, 1])));
     }
 

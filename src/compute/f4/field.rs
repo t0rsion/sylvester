@@ -1,102 +1,18 @@
 //! Field context for the F4 engine (design section 4).
 //!
-//! [`Small31`] implements [`FieldOps`] for a prime below 2^31. It
-//! multiplies with Shoup's method and delays the additions and one
-//! conditional subtraction.
-//!
-//! M2 chunk F1 measured this kernel against a raw-product kernel that
-//! accumulated `factor * w` and swept the accumulator every 15
-//! applications. Shoup won on six of the eight measured cells and by
-//! 2.25x on katsura-10, so the raw kernel is gone (design open decision
-//! 6). The run builds one context and instantiates the kernel with it,
-//! so a multiply carries no branch.
+//! [`Small31`] delays modular reduction until it reads a lane. An
+//! addition that carries across `2^64` adds the residue of `2^64`.
 
 /// The exclusive upper bound on a modulus, 2^31.
 ///
 /// `PolynomialRing::prime_field` accepts `2 <= p <= 2^31 - 1`, so every
-/// prime the crate supports fits both kernels.
+/// prime the crate supports fits the kernel.
 pub(crate) const MODULUS_LIMIT: u64 = 1 << 31;
-
-/// The number of `axpy` applications one accumulator lane absorbs.
-///
-/// `capacity` is the largest value the lane holds, `start` the largest
-/// value in a lane after a sweep, and `addend` the largest value one
-/// application adds to one lane. `addend` must be at least 1. The count
-/// is exact: `start + n * addend` is at most `capacity`, and one more
-/// application passes `capacity`.
-pub(crate) const fn applications_before_sweep(capacity: u64, start: u64, addend: u64) -> u64 {
-    (capacity - start) / addend
-}
-
-/// Arithmetic in F_p for one run of the F4 engine.
-///
-/// A coefficient is a value below `p`. The reduction accumulator is one
-/// `u64` lane per column. A lane holds a value below `p` after a scatter
-/// or a sweep, and [`FieldOps::axpy`] adds to it without reducing. The
-/// caller counts applications to the current accumulator and calls
-/// [`FieldOps::sweep`] at [`FieldOps::applications_between_sweeps`]. That
-/// count is what keeps a lane inside `u64`.
-pub(crate) trait FieldOps {
-    /// The stored coefficient. Every value is below `p`.
-    type Coeff: Copy;
-
-    /// Add two coefficients.
-    fn add(&self, a: Self::Coeff, b: Self::Coeff) -> Self::Coeff;
-
-    /// Subtract `b` from `a`.
-    fn sub(&self, a: Self::Coeff, b: Self::Coeff) -> Self::Coeff;
-
-    /// Reduce one accumulator lane to its representative in `[0, p)`.
-    fn reduce_acc(&self, acc: u64) -> Self::Coeff;
-
-    /// The inverse of a nonzero coefficient.
-    ///
-    /// The caller passes a value in `1 ..= p - 1`. The engine calls this
-    /// once per new pivot, never per column.
-    fn inv(&self, a: Self::Coeff) -> Self::Coeff;
-
-    /// Fill `out` with the multiply precomputation for `vals`.
-    ///
-    /// `out` is cleared first, so a workspace vector keeps its capacity
-    /// and a caller can reserve it under the memory budget. The result
-    /// belongs to one coefficient vector and stops being valid as soon as
-    /// that vector changes. Rebuild it after normalization and after
-    /// interreduction, before the row reduces anything.
-    fn precompute(&self, vals: &[Self::Coeff], out: &mut Vec<u64>);
-
-    /// Add `factor * vals[k]` into lane `cols[k]`, for every `k`.
-    ///
-    /// `cols`, `vals`, and `shoup` describe one row: `cols` and `vals`
-    /// have the same length, and `shoup` is what
-    /// [`FieldOps::precompute`] wrote for `vals`. Column indices are
-    /// strictly increasing, so no lane takes two addends from one call,
-    /// and each is below `acc.len()`. `factor` is below `p`. The lanes
-    /// are not reduced.
-    fn axpy(
-        &self,
-        acc: &mut [u64],
-        cols: &[u32],
-        vals: &[Self::Coeff],
-        shoup: &[u64],
-        factor: Self::Coeff,
-    );
-
-    /// Reduce every lane of `acc` to its representative in `[0, p)`.
-    fn sweep(&self, acc: &mut [u64]);
-
-    /// The number of [`FieldOps::axpy`] applications between two sweeps.
-    ///
-    /// The count holds for an accumulator whose lanes are below `p`, so
-    /// it is counted from the scatter or from the last sweep. A debug
-    /// build checks each lane in [`FieldOps::axpy`], so a missing sweep
-    /// fails there instead of wrapping.
-    fn applications_between_sweeps(&self) -> u64;
-}
 
 /// The high 64 bits of a 64-by-64 bit product.
 ///
-/// The `u128` multiply is one widening machine multiply. Nothing else in
-/// either kernel widens past `u64`.
+/// The `u128` multiply is one widening machine multiply. The pivot application
+/// uses `u64` products.
 #[inline]
 const fn mulhi(a: u64, b: u64) -> u64 {
     (((a as u128) * (b as u128)) >> 64) as u64
@@ -120,27 +36,22 @@ fn inverse(a: u32, p: u32) -> u32 {
     }
 }
 
-/// The Shoup kernel for a prime below 2^31.
-///
-/// A product reaches the accumulator below `2p`, not below `p`: Shoup's
-/// method leaves a value below `2p` and the kernel does not correct it.
-/// The accumulator is reduced when it is read, so the correction buys
-/// nothing and costs a compare per nonzero. One application therefore
-/// adds at most `2p - 1` to a lane, and a lane that starts below `p`
-/// absorbs `(u64::MAX - (p - 1)) / (2p - 1)` applications, which is above
-/// 2^32 for every prime the ring accepts.
+/// The field kernel for a prime below 2^31.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Small31 {
     p: u32,
     p64: u64,
     /// Barrett's multiplier, `floor(2^64 / p)`.
     mu: u64,
-    per_sweep: u64,
-    /// The largest lane value that still takes one more application.
-    lane_limit: u64,
+    /// The residue of the value discarded by a `u64` carry.
+    radix: u64,
 }
 
 impl Small31 {
+    pub(crate) fn is_binary(&self) -> bool {
+        self.p == 2
+    }
+
     /// Build the context for the modulus `p`, with `2 <= p < 2^31`.
     pub(crate) fn new(p: u32) -> Self {
         assert!(p >= 2, "the modulus must be at least 2");
@@ -150,50 +61,32 @@ impl Small31 {
             p,
             p64,
             mu: ((1u128 << 64) / p64 as u128) as u64,
-            per_sweep: applications_before_sweep(u64::MAX, p64 - 1, 2 * p64 - 1),
-            lane_limit: u64::MAX - (2 * p64 - 1),
+            radix: ((1u128 << 64) % p64 as u128) as u64,
         }
     }
 
-    /// The modulus.
-    pub(crate) fn modulus(&self) -> u32 {
-        self.p
+    #[inline]
+    pub(super) fn add_product(&self, lane: &mut u64, value: u32, factor: u64) {
+        debug_assert!(value < self.p, "a coefficient is below p");
+        let product = u64::from(value) * factor;
+        let (sum, carry) = lane.overflowing_add(product);
+        // A carry leaves sum below product, so adding radix < p fits.
+        *lane = sum + if carry { self.radix } else { 0 };
     }
 
-    /// Shoup's precomputation for one coefficient, `floor(w * 2^32 / p)`.
+    /// Add `factor * vals[k]` into lane `cols[k]`, for every `k`.
     ///
-    /// `w < p < 2^31` keeps `w << 32` inside `u64`.
+    /// `cols` and `vals` have the same length. Column indices increase
+    /// strictly and are below `acc.len()`. `factor` and each value are
+    /// below `p`.
     #[inline]
-    fn shoup_of(&self, w: u32) -> u64 {
-        debug_assert!((w as u64) < self.p64, "a coefficient is below p");
-        ((w as u64) << 32) / self.p64
+    pub(crate) fn axpy(&self, acc: &mut [u64], cols: &[u32], vals: &[u32], factor: u32) {
+        self.axpy_rows(acc.as_chunks_mut::<1>().0, cols, vals, [factor]);
     }
 
-    fn debug_check_axpy(&self, cols: &[u32], vals: &[u32], shoup: &[u64], factor: u32) {
-        debug_assert_eq!(cols.len(), vals.len(), "a row has one column per value");
-        debug_assert_eq!(shoup.len(), vals.len(), "the Shoup array is stale");
-        debug_assert!(factor < self.p, "the factor is below p");
-        debug_assert!(
-            cols.windows(2).all(|w| w[0] < w[1]),
-            "column indices are strictly increasing"
-        );
-    }
-
-    /// Return `value * factor` modulo `p`, in `[0, 2p)`.
     #[inline]
-    fn shoup_product(&self, value: u32, precomputed: u64, factor: u64) -> u64 {
-        let quotient = (precomputed * factor) >> 32;
-        let product = u64::from(value) * factor - quotient * self.p64;
-        debug_assert!(product < 2 * self.p64, "Shoup left a value at or above 2p");
-        product
-    }
-}
-
-impl FieldOps for Small31 {
-    type Coeff = u32;
-
-    #[inline]
-    fn add(&self, a: u32, b: u32) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn add(&self, a: u32, b: u32) -> u32 {
         debug_assert!(a < self.p && b < self.p, "both terms are below p");
         // p < 2^31 keeps the sum inside u32.
         let s = a + b;
@@ -201,7 +94,7 @@ impl FieldOps for Small31 {
     }
 
     #[inline]
-    fn sub(&self, a: u32, b: u32) -> u32 {
+    pub(crate) fn sub(&self, a: u32, b: u32) -> u32 {
         debug_assert!(a < self.p && b < self.p, "both terms are below p");
         // a + (p - b) is at most 2p - 1, which is inside u32.
         let d = a + (self.p - b);
@@ -209,7 +102,7 @@ impl FieldOps for Small31 {
     }
 
     #[inline]
-    fn reduce_acc(&self, acc: u64) -> u32 {
+    pub(crate) fn reduce_acc(&self, acc: u64) -> u32 {
         // mu = floor(2^64 / p) makes q either floor(acc / p) or one less,
         // so r is below 2p and one correction is enough. q * p is at most
         // acc, so it does not overflow.
@@ -220,38 +113,31 @@ impl FieldOps for Small31 {
         r as u32
     }
 
-    fn inv(&self, a: u32) -> u32 {
+    pub(crate) fn inv(&self, a: u32) -> u32 {
         inverse(a, self.p)
     }
 
-    fn precompute(&self, vals: &[u32], out: &mut Vec<u64>) {
-        out.clear();
-        out.extend(vals.iter().map(|&w| self.shoup_of(w)));
-    }
-
+    /// Apply a pivot tail to the rows of a tile.
     #[inline]
-    fn axpy(&self, acc: &mut [u64], cols: &[u32], vals: &[u32], shoup: &[u64], factor: u32) {
-        self.debug_check_axpy(cols, vals, shoup, factor);
-        let factor = u64::from(factor);
-        for ((&col, &value), &precomputed) in cols.iter().zip(vals).zip(shoup) {
-            let product = self.shoup_product(value, precomputed, factor);
-            debug_assert!(
-                acc[col as usize] <= self.lane_limit,
-                "the lane needed a sweep"
-            );
-            acc[col as usize] += product;
+    pub(crate) fn axpy_rows<const N: usize>(
+        &self,
+        acc: &mut [[u64; N]],
+        cols: &[u32],
+        vals: &[u32],
+        factors: [u32; N],
+    ) {
+        debug_assert_eq!(cols.len(), vals.len(), "a row has one column per value");
+        debug_assert!(factors.iter().all(|&factor| factor < self.p));
+        debug_assert!(
+            cols.windows(2).all(|pair| pair[0] < pair[1]),
+            "column indices are strictly increasing"
+        );
+        let factors = factors.map(u64::from);
+        for (&col, &value) in cols.iter().zip(vals) {
+            for (lane, factor) in acc[col as usize].iter_mut().zip(factors) {
+                self.add_product(lane, value, factor);
+            }
         }
-    }
-
-    fn sweep(&self, acc: &mut [u64]) {
-        for lane in acc.iter_mut() {
-            *lane = self.reduce_acc(*lane) as u64;
-        }
-    }
-
-    #[inline]
-    fn applications_between_sweeps(&self) -> u64 {
-        self.per_sweep
     }
 }
 
@@ -285,19 +171,11 @@ mod tests {
     }
 
     #[test]
-    fn shoup_precomputation_is_the_floor_of_the_scaled_quotient() {
-        let ctx = Small31::new(BENCH_P);
-        for w in [0u32, 1, 2, BENCH_P / 2, BENCH_P - 2, BENCH_P - 1] {
-            let want = ((w as u128) << 32) / BENCH_P as u128;
-            assert_eq!(ctx.shoup_of(w), want as u64, "w = {w}");
-        }
-    }
-
-    #[test]
     fn reduce_acc_covers_the_boundary_values() {
         for p in [2u32, 3, 97, 65521, BENCH_P, (1 << 31) - 1] {
             let ctx = Small31::new(p);
             let p64 = p as u64;
+            assert_eq!(ctx.reduce_acc(2 * (p64 - 1)), ctx.add(p - 1, p - 1));
             for x in [0, 1, p64 - 1, p64, p64 + 1, 2 * p64 - 1, 1 << 32, u64::MAX] {
                 assert_eq!(ctx.reduce_acc(x) as u64, x % p64, "p = {p}, x = {x}");
             }
@@ -305,37 +183,23 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_bound_is_above_two_to_the_thirty_two() {
-        assert!(Small31::new(BENCH_P).applications_between_sweeps() > 1 << 32);
-    }
-
-    #[test]
-    fn the_shoup_product_stays_below_two_p() {
-        let ctx = Small31::new(BENCH_P);
-        let mut acc = [0u64; 1];
-        for w in [1u32, 2, BENCH_P / 3, BENCH_P - 1] {
-            for f in [1u32, 7, BENCH_P / 2, BENCH_P - 1] {
-                let mut shoup = Vec::new();
-                ctx.precompute(&[w], &mut shoup);
-                acc[0] = 0;
-                ctx.axpy(&mut acc, &[0], &[w], &shoup, f);
-                assert!(acc[0] < 2 * BENCH_P as u64, "w = {w}, f = {f}");
-                assert_eq!(
-                    ctx.reduce_acc(acc[0]) as u64,
-                    (w as u64 * f as u64) % BENCH_P as u64,
-                    "w = {w}, f = {f}"
-                );
+    fn axpy_matches_wide_arithmetic_across_carries() {
+        for p in [2u32, 3, 97, 65521, BENCH_P, (1 << 31) - 1] {
+            let field = Small31::new(p);
+            for start in [0, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+                let mut acc = [0, start];
+                let mut expected = u128::from(start);
+                for _ in 0..64 {
+                    field.axpy(&mut acc, &[1], &[p - 1], p - 1);
+                    expected += u128::from(p - 1).pow(2);
+                    assert_eq!(
+                        u128::from(field.reduce_acc(acc[1])),
+                        expected % u128::from(p),
+                        "p = {p}, start = {start}"
+                    );
+                }
+                assert_eq!(acc[0], 0);
             }
-        }
-    }
-
-    #[test]
-    fn the_sweep_bound_is_exact() {
-        for (capacity, start, addend) in [(u16::MAX as u64, 6, 7), (255, 10, 1), (1000, 999, 1000)]
-        {
-            let n = applications_before_sweep(capacity, start, addend);
-            assert!(start + n * addend <= capacity);
-            assert!(start + (n + 1) * addend > capacity);
         }
     }
 }

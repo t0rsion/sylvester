@@ -3,7 +3,6 @@
 from fractions import Fraction
 
 import pytest
-
 import sylvester
 
 
@@ -83,9 +82,10 @@ def test_a_prime_field_basis_has_no_lift_at_all(prime_ring):
         basis.lift()
 
 
-def test_the_rationals_have_no_certified_path(rational_ring):
-    with pytest.raises(ValueError):
-        cyclic_three(rational_ring).groebner_basis_certified()
+def test_the_rationals_certify_with_a_v3_certificate(rational_ring):
+    certified = cyclic_three(rational_ring).groebner_basis_certified()
+    assert certified.is_affine
+    assert certified.certificate[:4] == b"SYLV"
 
 
 def test_normal_form_over_the_rationals(rational_ring):

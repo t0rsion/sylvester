@@ -44,12 +44,6 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
             index + 1
         )
     })?;
-    if nvars == 0 {
-        return Err(format!(
-            "{origin} line {}: the ring has no variable",
-            index + 1
-        ));
-    }
     if nvars > MAX_VARIABLES {
         return Err(format!(
             "{origin} line {}: the file names {nvars} variables, the largest supported count is {MAX_VARIABLES}",
@@ -74,7 +68,6 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
         domain: None,
         nvars: Some(nvars),
         body: Body::Terms(polynomials),
-        record: None,
     })
 }
 
@@ -117,22 +110,31 @@ fn is_coefficient(text: &str) -> bool {
 }
 
 /// Write a `syl` source.
-pub fn write(header: &Header<'_>, polynomials: &[Rendered], out: &mut dyn Write) -> io::Result<()> {
+pub fn write(
+    header: &Header<'_>,
+    polynomials: impl ExactSizeIterator<Item = Rendered>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     writeln!(out, "{}", header.names.len())?;
     for polynomial in polynomials {
-        let terms: Vec<String> = polynomial
-            .terms
-            .iter()
-            .map(|(coefficient, exponents)| {
-                let mut term = coefficient.clone();
-                for exponent in exponents {
-                    term.push(',');
-                    term.push_str(&exponent.to_string());
-                }
-                term
-            })
-            .collect();
-        writeln!(out, "{}", terms.join(";"))?;
+        if polynomial.terms.is_empty() {
+            writeln!(out, "0{}", ",0".repeat(header.names.len()))?;
+            continue;
+        }
+        write_terms(&polynomial, out)?;
     }
     Ok(())
+}
+
+fn write_terms(polynomial: &Rendered, out: &mut dyn Write) -> io::Result<()> {
+    for (index, (coefficient, exponents)) in polynomial.terms.iter().enumerate() {
+        if index > 0 {
+            write!(out, ";")?;
+        }
+        write!(out, "{coefficient}")?;
+        for exponent in exponents {
+            write!(out, ",{exponent}")?;
+        }
+    }
+    writeln!(out)
 }

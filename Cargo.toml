@@ -1,11 +1,11 @@
 [package]
 name = "sylvester"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/t0rsion/sylvester"
-description = "Gröbner bases and finite quotient algebras over prime fields and the rationals, with independent prime-field certificate verifiers"
+description = "Gröbner bases and finite quotient algebras over prime fields and the rationals, with independent certificate verifiers"
 readme = "README.md"
 exclude = ["/benchmarks"]
 keywords = ["groebner", "f4", "algebra", "polynomial", "mathematics"]

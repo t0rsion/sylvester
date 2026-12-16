@@ -44,7 +44,7 @@ pub(crate) fn sub_scaled(
         if cofactor.is_zero() {
             continue;
         }
-        *slot = slot.sub_scaled_checked(cofactor, &coeff, mono, ops)?;
+        slot.sub_scaled_assign(cofactor, &coeff, mono, ops, &mut Vec::new())?;
     }
     Ok(())
 }
@@ -156,7 +156,10 @@ mod tests {
             .clone();
         let coeff = Felt::new(3, 7);
 
-        let expected = input[0].sub_scaled(&input[1], &coeff, &mono, ring.ops());
+        let mut expected = input[0].clone();
+        expected
+            .sub_scaled_assign(&input[1], &coeff, &mono, ring.ops(), &mut Vec::new())
+            .unwrap();
         let mut origin = unit(&ring, 0, 2);
         sub_scaled(&mut origin, &unit(&ring, 1, 2), coeff, &mono, ring.ops())
             .expect("the product fits");

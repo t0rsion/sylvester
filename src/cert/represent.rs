@@ -69,7 +69,7 @@ pub(crate) fn spair_representations(
             if lm_i.nvars() != lm_j.nvars() || lm_i.is_coprime(lm_j) {
                 continue;
             }
-            let spoly = basis[i].s_polynomial(&basis[j], ops);
+            let spoly = basis[i].s_polynomial_checked(&basis[j], ops)?;
             let (cofactors, remainder) = divide(&spoly, basis, ops, budget)?;
             if !remainder.is_zero() {
                 return Err(CertifyError::Emitter(EmitterFault::NotAGroebnerBasis {

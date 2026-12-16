@@ -20,7 +20,7 @@ if [[ ! $target =~ ^[a-z0-9_]+(-[a-z0-9_]+)+$ ]]; then
 fi
 
 case "$target" in
-    *-pc-windows-*)
+    *-windows-*)
         binary_name=sylv.exe
         archive_suffix=zip
         ;;
@@ -39,8 +39,8 @@ fi
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)
 archive_stem="sylv-$tag-$target"
-archive_path="$output_dir/$archive_stem.$archive_suffix"
-staging_root=$(mktemp -d)
+archive_name="$archive_stem.$archive_suffix"
+staging_root=$(mktemp -d "$output_dir/.package-cli.XXXXXX")
 trap 'rm -rf "$staging_root"' EXIT
 staging_dir="$staging_root/$archive_stem"
 mkdir -p "$staging_dir"
@@ -52,9 +52,10 @@ if [[ $archive_suffix == zip ]]; then
         echo "7z is required to create Windows archives" >&2
         exit 1
     }
-    (cd "$staging_root" && 7z a -tzip "$archive_path" "$archive_stem" >/dev/null)
+    (cd "$staging_root" && 7z a -tzip "$archive_name" "$archive_stem" >/dev/null)
 else
-    tar -C "$staging_root" -czf "$archive_path" "$archive_stem"
+    tar -C "$staging_root" -czf "$staging_root/$archive_name" "$archive_stem"
 fi
 
-printf '%s\n' "$archive_path"
+mv -f "$staging_root/$archive_name" "$output_dir/"
+printf '%s\n' "$output_dir/$archive_name"

@@ -11,11 +11,12 @@
 
 use super::Ctx;
 use super::arith::{self, Mono, Poly};
-use super::decode::{Pool, Reader, bounded, capped};
+use super::decode::{Pool, Reader, add_count, bounded, capped};
 use super::replay::{lead_matches, pair_count};
 use crate::verify::error::{
     BinaryFault, Cap, DivisionFault, DivisionSite, VerifyError, WitnessFault,
 };
+use crate::verify::limits::Meter;
 
 const KIND_COPRIME: u64 = 0;
 const KIND_CHAIN: u64 = 1;
@@ -51,11 +52,11 @@ fn division_trace(
     ctx: &mut Ctx<'_>,
 ) -> Result<Vec<Step>, VerifyError> {
     let count = division_count(reader, steps, ctx)?;
+    ctx.meter.hold(count)?;
     let mut trace: Vec<Step> = Vec::with_capacity(count);
     for _ in 0..count {
         trace.push(division_step(reader, pool, basis_len, ctx)?);
     }
-    ctx.meter.hold(trace.len())?;
     Ok(trace)
 }
 
@@ -66,13 +67,12 @@ fn division_count(
 ) -> Result<usize, VerifyError> {
     let count = reader.varint(&mut ctx.meter)?;
     let count = capped(count, ctx.limits.max_division_steps, Cap::DivisionSteps)?;
-    steps.total += count;
-    if steps.total > ctx.limits.max_total_division_steps {
-        return Err(VerifyError::CapExceeded {
-            cap: Cap::TotalDivisionSteps,
-            limit: ctx.limits.max_total_division_steps,
-        });
-    }
+    add_count(
+        &mut steps.total,
+        count,
+        ctx.limits.max_total_division_steps,
+        Cap::TotalDivisionSteps,
+    )?;
     if count > reader.remaining() {
         return Err(VerifyError::MalformedBinary {
             reason: BinaryFault::Truncated,
@@ -188,7 +188,7 @@ pub(super) fn membership(
 }
 
 /// The pair index of `(i, j)` with `i < j`, in lexicographic pair order.
-fn pair_index(i: u64, j: u64, len: u64) -> u64 {
+fn pair_index(i: u128, j: u128, len: u128) -> u128 {
     i * len - i * (i + 1) / 2 + (j - i - 1)
 }
 
@@ -197,7 +197,9 @@ fn pair_index(i: u64, j: u64, len: u64) -> u64 {
 /// The block of pairs that start with `i` begins at `pair_index(i, i+1)`,
 /// which increases with `i`, so a binary search finds `i`.
 fn pair_of(t: u64, len: u64) -> (usize, usize) {
-    let (mut low, mut high) = (0u64, len - 1);
+    let t = u128::from(t);
+    let len = u128::from(len);
+    let (mut low, mut high) = (0u128, len - 1);
     while low < high {
         let mid = low + (high - low).div_ceil(2);
         if pair_index(mid, mid + 1, len) <= t {
@@ -221,14 +223,14 @@ pub(super) fn pairs(
 ) -> Result<(), VerifyError> {
     let count = pair_count(basis.len());
     let len = basis.len() as u64;
-    if count > reader.remaining() as u64 {
+    if count > reader.remaining() as u128 {
         return Err(VerifyError::MalformedBinary {
             reason: BinaryFault::Truncated,
             offset: reader.offset(),
         });
     }
     let witnesses = decode_witnesses(
-        count,
+        count as u64,
         len,
         &mut WitnessDecoder {
             reader,
@@ -336,6 +338,7 @@ fn validate_witnesses(
 ) -> Result<(), VerifyError> {
     let mut validated = vec![false; witnesses.len()];
     for &t in order {
+        ctx.meter.charge(1)?;
         let pair = pair_of(t as u64, len);
         validate_witness(&witnesses[t], pair, basis, pool, &validated, len, ctx)?;
         validated[t] = true;
@@ -433,7 +436,11 @@ fn spoly(basis: &[Poly], i: usize, j: usize, ctx: &mut Ctx<'_>) -> Result<Poly, 
 fn dependencies(i: usize, j: usize, k: usize, len: u64) -> [usize; 2] {
     let sorted = |a: usize, b: usize| {
         let (low, high) = if a < b { (a, b) } else { (b, a) };
-        pair_index(low as u64, high as u64, len) as usize
+        pair_index(
+            u128::from(low as u64),
+            u128::from(high as u64),
+            u128::from(len),
+        ) as usize
     };
     [sorted(i, k), sorted(k, j)]
 }
@@ -451,10 +458,10 @@ fn topological_order(
     let count = witnesses.len();
     ctx.meter.charge(count as u64)?;
     let (waiting, dependents) = dependency_counts(witnesses, len, ctx)?;
-    let offsets = dependency_offsets(&dependents);
-    let edges = dependency_edges(witnesses, len, &offsets);
+    let offsets = dependency_offsets(&dependents, &mut ctx.meter)?;
+    let edges = dependency_edges(witnesses, len, &offsets, &mut ctx.meter)?;
     let (order, waiting) = kahn_order(waiting, &offsets, &edges, ctx)?;
-    check_cycle(order, waiting, count, len)
+    check_cycle(order, waiting, len, &mut ctx.meter)
 }
 
 fn dependency_counts(
@@ -466,6 +473,7 @@ fn dependency_counts(
     let mut waiting = vec![0u32; count];
     let mut dependents = vec![0usize; count];
     for (t, witness) in witnesses.iter().enumerate() {
+        ctx.meter.charge(1)?;
         if let Witness::Chain { k } = witness {
             let (i, j) = pair_of(t as u64, len);
             waiting[t] = 2;
@@ -478,32 +486,39 @@ fn dependency_counts(
     Ok((waiting, dependents))
 }
 
-fn dependency_offsets(dependents: &[usize]) -> Vec<usize> {
-    let count = dependents.len();
-    let mut offsets = vec![0usize; count + 1];
-    let mut at = 0usize;
-    for (slot, edges) in offsets.iter_mut().zip(dependents) {
-        *slot = at;
+fn dependency_offsets(dependents: &[usize], meter: &mut Meter) -> Result<Vec<usize>, VerifyError> {
+    let mut offsets = Vec::with_capacity(dependents.len() + 1);
+    let mut at = 0;
+    for &edges in dependents {
+        meter.charge(1)?;
+        offsets.push(at);
         at += edges;
     }
-    offsets[count] = at;
-    offsets
+    offsets.push(at);
+    Ok(offsets)
 }
 
-fn dependency_edges(witnesses: &[Witness], len: u64, offsets: &[usize]) -> Vec<usize> {
+fn dependency_edges(
+    witnesses: &[Witness],
+    len: u64,
+    offsets: &[usize],
+    meter: &mut Meter,
+) -> Result<Vec<usize>, VerifyError> {
     let count = witnesses.len();
     let mut edges = vec![0usize; offsets[count]];
     let mut filled = vec![0usize; count];
     for (t, witness) in witnesses.iter().enumerate() {
+        meter.charge(1)?;
         if let Witness::Chain { k } = witness {
             let (i, j) = pair_of(t as u64, len);
             for dependency in dependencies(i, j, *k, len) {
+                meter.charge(1)?;
                 edges[offsets[dependency] + filled[dependency]] = t;
                 filled[dependency] += 1;
             }
         }
     }
-    edges
+    Ok(edges)
 }
 
 fn kahn_order(
@@ -514,11 +529,18 @@ fn kahn_order(
 ) -> Result<(Vec<usize>, Vec<u32>), VerifyError> {
     let count = waiting.len();
     let mut order: Vec<usize> = Vec::with_capacity(count);
-    let mut ready: Vec<usize> = (0..count).filter(|&t| waiting[t] == 0).collect();
+    let mut ready = Vec::new();
+    for (t, &remaining) in waiting.iter().enumerate() {
+        ctx.meter.charge(1)?;
+        if remaining == 0 {
+            ready.push(t);
+        }
+    }
     while let Some(t) = ready.pop() {
         ctx.meter.charge(1)?;
         order.push(t);
         for &dependent in &edges[offsets[t]..offsets[t + 1]] {
+            ctx.meter.charge(1)?;
             waiting[dependent] -= 1;
             if waiting[dependent] == 0 {
                 ready.push(dependent);
@@ -531,20 +553,61 @@ fn kahn_order(
 fn check_cycle(
     order: Vec<usize>,
     waiting: Vec<u32>,
-    count: usize,
     len: u64,
+    meter: &mut Meter,
 ) -> Result<Vec<usize>, VerifyError> {
-    if order.len() != count {
-        let stuck = waiting
-            .iter()
-            .position(|&left| left > 0)
-            .expect("a graph that does not empty holds a waiting node");
-        let (i, j) = pair_of(stuck as u64, len);
-        return Err(VerifyError::Witness {
-            i,
-            j,
-            fault: WitnessFault::Cycle,
-        });
+    if order.len() == waiting.len() {
+        return Ok(order);
     }
-    Ok(order)
+    for (stuck, left) in waiting.into_iter().enumerate() {
+        meter.charge(1)?;
+        if left > 0 {
+            let (i, j) = pair_of(stuck as u64, len);
+            return Err(VerifyError::Witness {
+                i,
+                j,
+                fault: WitnessFault::Cycle,
+            });
+        }
+    }
+    unreachable!("a graph that does not empty holds a waiting node")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topological_order_charges_graph_scans_and_edges() {
+        let limits = crate::verify::Limits {
+            max_work_units: 23,
+            ..crate::verify::Limits::default()
+        };
+        let mut ctx = Ctx {
+            limits: &limits,
+            meter: Meter::new(&limits),
+            modulus: 7,
+            nvars: 3,
+        };
+        let witnesses = [Witness::Coprime, Witness::Chain { k: 1 }, Witness::Coprime];
+        assert_eq!(
+            topological_order(&witnesses, 3, &mut ctx),
+            Err(VerifyError::CapExceeded {
+                cap: Cap::WorkUnits,
+                limit: 23,
+            })
+        );
+    }
+
+    #[test]
+    fn pair_index_uses_wide_intermediates() {
+        let len = (1u64 << 32) + 2;
+        let i = len - 2;
+        let j = len - 1;
+        let expected = u128::from(i) * u128::from(len) - u128::from(i) * u128::from(i + 1) / 2
+            + u128::from(j - i - 1);
+        let index = pair_index(u128::from(i), u128::from(j), u128::from(len));
+        assert_eq!(index, expected);
+        assert_eq!(pair_of(index as u64, len), (i as usize, j as usize));
+    }
 }

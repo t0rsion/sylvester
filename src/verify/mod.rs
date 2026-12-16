@@ -1,5 +1,5 @@
-//! Independent verifiers for the v1 JSON and v2 binary certificate
-//! contracts.
+//! Independent verifiers for the v1 JSON, v2 binary, and v3 rational
+//! certificate contracts.
 //!
 //! The engines are untrusted candidate generators. This module is the trust
 //! boundary. It reads certificate bytes and returns a [`VerifiedGb`] only
@@ -7,7 +7,9 @@
 //!
 //! The module shares no code with the engines. It carries its own field
 //! arithmetic, its own monomial and polynomial types, its own grevlex
-//! comparison, its own decoder, and its own S-pair enumeration.
+//! comparison, its own decoder, and its own S-pair enumeration. The v3
+//! verifier, reached through [`verify_rational`], also carries its own big
+//! numbers and rational arithmetic.
 //!
 //! Acceptance proves that the input and the basis generate the same ideal,
 //! and that the basis is the reduced Gröbner basis of that ideal under
@@ -34,13 +36,16 @@ mod error;
 mod json;
 mod limits;
 pub mod v2;
+mod v3;
 
 pub use algebra::{Exp, Mono, Poly, Term};
 pub use error::{
-    BasisFault, BinaryFault, Cap, DivisionFault, DivisionSite, Location, NodeFault, PolyFault,
-    PoolFault, Syntax, VerifyError, WitnessFault,
+    BasisFault, BinaryFault, BindingFault, Cap, CoefficientFault, CoefficientPart, DivisionFault,
+    DivisionSite, Location, NodeFault, PolyFault, PoolFault, Syntax, VerifyError, WitnessFault,
 };
 pub use limits::Limits;
+pub(crate) use v3::{DecodedRationalLists, decode_lists};
+pub use v3::{RationalCoeff, RationalPoly, RationalTerm, VerifiedRationalGb};
 
 const V1_FIRST: u8 = b'{';
 
@@ -105,6 +110,34 @@ pub fn verify_with_limits(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, V
     }
 }
 
+/// Verify `sylv-gb-cert-v3` bytes under the default caps.
+///
+/// The generic [`verify`] does not route v3. See
+/// [`verify_rational_with_limits`].
+pub fn verify_rational(bytes: &[u8]) -> Result<VerifiedRationalGb, VerifyError> {
+    verify_rational_with_limits(bytes, &Limits::default())
+}
+
+/// Verify `sylv-gb-cert-v3` bytes under caller-supplied caps.
+///
+/// Acceptance proves that the input list and the basis in the bytes
+/// generate the same ideal of the rational polynomial ring, and that the
+/// basis is the reduced Gröbner basis of that ideal under grevlex. The input
+/// list is the one in the certificate, so the caller compares it with its
+/// own list. A prime-field certificate inside the bytes bounds the
+/// dimensions.
+///
+/// The caps stop the work before the verifier allocates past them. An
+/// exhausted verifier reports [`VerifyError::CapExceeded`] or
+/// [`VerifyError::DeadlineExceeded`]. Neither value says the certificate is
+/// invalid.
+pub fn verify_rational_with_limits(
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<VerifiedRationalGb, VerifyError> {
+    v3::verify_with_limits(bytes, limits)
+}
+
 fn verify_v1(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, VerifyError> {
     let outcome = json::decode(bytes, limits).and_then(|raw| checks::check(raw, limits));
     // A passed deadline outranks acceptance and invalidity. A cap already
@@ -121,60 +154,9 @@ fn verify_v1(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, VerifyError> {
     })
 }
 
-/// Convert an accepted v2 value without sharing any verifier arithmetic.
-fn from_v2(accepted: v2::Accepted, limits: &Limits) -> Result<VerifiedGb, VerifyError> {
-    let mut ticker = limits.ticker();
-    ticker.now()?;
-    let verified = VerifiedGb {
-        modulus: accepted.modulus,
-        nvars: accepted.nvars,
-        input: convert_v2_polynomials(accepted.input, &mut ticker)?,
-        basis: convert_v2_polynomials(accepted.basis, &mut ticker)?,
-    };
-    ticker.now()?;
-    Ok(verified)
-}
-
-fn convert_v2_polynomials(
-    raw: Vec<v2::DensePoly>,
-    ticker: &mut limits::Ticker,
-) -> Result<Vec<Poly>, VerifyError> {
-    let mut polynomials = Vec::with_capacity(raw.len());
-    for terms in raw {
-        ticker.step()?;
-        let mut converted = Vec::with_capacity(terms.len());
-        for (coefficient, exponents) in terms {
-            ticker.step()?;
-            converted.push(Term::new(coefficient, Mono::new(exponents)));
-        }
-        polynomials.push(Poly::new(converted));
-    }
-    Ok(polynomials)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn v2_conversion_checks_cancellation_after_the_obligations() {
-        let accepted = v2::Accepted {
-            modulus: 7,
-            nvars: 0,
-            input: Vec::new(),
-            basis: Vec::new(),
-        };
-        let limits = Limits {
-            cancellation: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                true,
-            ))),
-            ..Limits::default()
-        };
-        assert_eq!(
-            from_v2(accepted, &limits),
-            Err(VerifyError::DeadlineExceeded)
-        );
-    }
 
     const UNIT_IDEAL: &str = concat!(
         r#"{"schema":"sylv-gb-cert-v1","order":"grevlex-v1","modulus":7,"nvars":2,"#,

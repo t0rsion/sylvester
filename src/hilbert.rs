@@ -11,6 +11,7 @@ use std::fmt;
 use std::mem::size_of;
 
 use num_bigint::BigInt;
+use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 use rustc_hash::FxHashMap;
 
@@ -53,6 +54,7 @@ use crate::ring::rational::limb_bytes;
 pub struct HilbertSeries {
     numerator: Vec<BigInt>,
     denominator_power: usize,
+    invariants: Option<(usize, BigInt)>,
 }
 
 impl HilbertSeries {
@@ -84,13 +86,7 @@ impl HilbertSeries {
     /// convention, which `None` reports because the return type counts up
     /// from 0.
     pub fn dimension(&self) -> Option<usize> {
-        self.cancelled().map(|(_, cancelled)| {
-            debug_assert!(
-                cancelled <= self.denominator_power,
-                "the numerator of a monomial ideal holds at most n factors of 1 - t"
-            );
-            self.denominator_power.saturating_sub(cancelled)
-        })
+        self.invariants.as_ref().map(|(dimension, _)| *dimension)
     }
 
     /// The multiplicity of the quotient ring, or `None` for the zero ring.
@@ -100,8 +96,20 @@ impl HilbertSeries {
     /// dimension of the whole quotient over `k`, which is the number of
     /// solutions with multiplicity.
     pub fn multiplicity(&self) -> Option<BigInt> {
-        self.cancelled()
-            .map(|(numerator, _)| numerator.into_iter().sum())
+        self.invariants.as_ref().map(|(_, value)| value.clone())
+    }
+
+    /// Estimate heap bytes retained by the numerator and multiplicity.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let vector = dense_bytes(self.numerator.capacity());
+        let total = self.numerator.iter().fold(vector, |bytes, coeff| {
+            bytes.saturating_add(limb_bytes(coeff))
+        });
+        total.saturating_add(
+            self.invariants
+                .as_ref()
+                .map_or(0, |(_, value)| limb_bytes(value)),
+        )
     }
 
     /// The dimension over `k` of the piece of degree `degree`.
@@ -123,26 +131,9 @@ impl HilbertSeries {
             .iter()
             .take(degree + 1)
             .enumerate()
+            .filter(|(_, coeff)| !coeff.is_zero())
             .map(|(index, coeff)| coeff * binomial(degree - index + rank, rank))
             .sum()
-    }
-
-    /// The numerator with every factor of `1 - t` cancelled, next to the
-    /// number cancelled, or `None` for the zero numerator.
-    ///
-    /// The zero numerator is tested first. Cancelling `1 - t` out of it
-    /// would not stop.
-    fn cancelled(&self) -> Option<(Vec<BigInt>, usize)> {
-        if self.numerator.is_empty() {
-            return None;
-        }
-        let mut numerator = self.numerator.clone();
-        let mut cancelled = 0;
-        while let Some(quotient) = divide_by_one_minus_t(&numerator) {
-            numerator = quotient;
-            cancelled += 1;
-        }
-        Some((numerator, cancelled))
     }
 }
 
@@ -241,21 +232,26 @@ pub(crate) fn hilbert_series<D: Domain>(
     nvars: usize,
     limits: &ComputeLimits,
 ) -> Result<HilbertSeries, HilbertError> {
-    let leading = basis.iter().filter_map(|f| f.lm()).cloned().collect();
-    let generators = minimal(leading);
-    let mut recursion = Recursion {
+    let recursion = Recursion {
         limits,
         nvars,
         memo: FxHashMap::default(),
-        memo_bytes: 0,
-        live_bytes: 0,
-        frames: 0,
+        stack: Vec::new(),
+        held: 0,
     };
-    let numerator = recursion.numerator(&generators)?;
-    Ok(HilbertSeries {
-        numerator,
-        denominator_power: nvars,
-    })
+    // A reduced basis already has pairwise nondividing leading monomials.
+    // The order in every memo key is ascending.
+    recursion.charge(generators_bytes(basis.len(), nvars))?;
+    let mut leading = Vec::with_capacity(basis.len());
+    for (index, polynomial) in basis.iter().rev().enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(stop.into());
+        }
+        if let Some(lm) = polynomial.lm() {
+            leading.push(lm.clone());
+        }
+    }
+    recursion.compute(leading)
 }
 
 /// Report whether every polynomial holds terms of one degree.
@@ -269,257 +265,216 @@ pub(crate) fn all_homogeneous<D: Domain>(polynomials: &[Polynomial<D>]) -> bool 
     })
 }
 
-/// The recursion of section 6.2 of `docs/rational-design.md`, with its memo
-/// table and its meters.
+/// Each node holds one minimal, sorted list of generators as its memo key.
 struct Recursion<'a> {
     limits: &'a ComputeLimits,
     nvars: usize,
-    memo: FxHashMap<Vec<Monomial>, Vec<BigInt>>,
-    memo_bytes: usize,
-    live_bytes: usize,
-    /// The frames the worklist holds.
-    frames: usize,
-}
-
-/// One node of the worklist.
-struct Frame {
-    generators: Vec<Monomial>,
-    state: State,
-    /// The bytes the two child sets hold, released when the node ends.
+    memo: FxHashMap<Vec<Monomial>, HilbertSeries>,
+    stack: Vec<Pending>,
+    /// The heap storage of the memo entries and suspended branches.
     held: usize,
-    /// The bytes the numerator of the left child holds.
-    left_bytes: usize,
 }
 
-/// How far a node has got.
-enum State {
-    /// Nothing is done yet.
-    Fresh,
-    /// The left child runs. `colon` is the right child, still to run.
+struct Pending {
+    key: Vec<Monomial>,
+    shift: usize,
+    waiting: Waiting,
+}
+
+enum Waiting {
     Left { colon: Vec<Monomial> },
-    /// The right child runs. `left` is what the left child returned.
-    Right { left: Vec<BigInt> },
+    Right { left: HilbertSeries },
 }
 
-impl Frame {
-    fn fresh(generators: Vec<Monomial>) -> Self {
-        Frame {
-            generators,
-            state: State::Fresh,
-            held: 0,
-            left_bytes: 0,
-        }
-    }
-}
-
-/// What one step of the worklist does next.
 enum Step {
-    /// Start a child node on `generators`.
     Down(Vec<Monomial>),
-    /// End this node with `numerator`.
-    Up(Vec<BigInt>),
+    Up(HilbertSeries),
 }
 
 impl Recursion<'_> {
-    /// The numerator of the monomial ideal `generators` generates.
-    ///
-    /// `generators` must be minimal and sorted ascending, which is what
-    /// makes it a memo key: one ideal has one key.
-    ///
-    /// The worklist is a heap allocated stack, not the calling stack. The
-    /// colon branch reaches one node per unit of the degree sum, so the
-    /// basis `[x^65535*y, z]` reaches 65,535 of them, and the calling
-    /// stack does not hold that many frames.
-    fn numerator(&mut self, generators: &[Monomial]) -> Result<Vec<BigInt>, HilbertError> {
-        let mut stack = vec![Frame::fresh(generators.to_vec())];
-        // What the node that ended last returned.
-        let mut value: Option<Vec<BigInt>> = None;
-        while !stack.is_empty() {
-            self.frames = stack.len();
-            self.charge(0)?;
-            let frame = stack.last_mut().expect("the loop tested the stack");
-            let step = self.advance(frame, &mut value)?;
-            match step {
-                Step::Down(generators) => stack.push(Frame::fresh(generators)),
-                Step::Up(numerator) => {
-                    stack.pop();
-                    value = Some(numerator);
-                }
-            }
+    fn compute(mut self, generators: Vec<Monomial>) -> Result<HilbertSeries, HilbertError> {
+        let mut step = Step::Down(generators);
+        loop {
+            step = match step {
+                Step::Down(key) => self.expand(key)?,
+                Step::Up(series) => match self.stack.pop() {
+                    Some(parent) => self.resume(parent, series)?,
+                    None => return Ok(series),
+                },
+            };
         }
-        Ok(value.expect("the root node ended"))
     }
 
-    fn advance(
-        &mut self,
-        frame: &mut Frame,
-        value: &mut Option<Vec<BigInt>>,
-    ) -> Result<Step, HilbertError> {
-        match std::mem::replace(&mut frame.state, State::Fresh) {
-            State::Fresh => self.expand(frame),
-            State::Left { colon } => {
-                let left = value.take().expect("the left child ended");
-                frame.left_bytes = series_bytes(&left);
-                self.live_bytes = self.live_bytes.saturating_add(frame.left_bytes);
-                frame.state = State::Right { left };
+    fn resume(&mut self, parent: Pending, series: HilbertSeries) -> Result<Step, HilbertError> {
+        let Pending {
+            key,
+            shift,
+            waiting,
+        } = parent;
+        match waiting {
+            Waiting::Left { colon } => {
+                self.held -= set_bytes(&colon, self.nvars);
+                self.held = self.held.saturating_add(series.estimated_heap_bytes());
+                self.stack.push(Pending {
+                    key,
+                    shift,
+                    waiting: Waiting::Right { left: series },
+                });
                 Ok(Step::Down(colon))
             }
-            State::Right { left } => {
-                let right = value.take().expect("the right child ended");
-                self.charge(dense_bytes(left.len().max(right.len() + 1)))?;
-                self.live_bytes = self
-                    .live_bytes
-                    .saturating_sub(frame.held.saturating_add(frame.left_bytes));
-                let sum = add_shifted(left, &right);
-                self.remember(&frame.generators, &sum);
-                Ok(Step::Up(sum))
+            Waiting::Right { left } => {
+                let held = left
+                    .estimated_heap_bytes()
+                    .saturating_add(set_bytes(&key, self.nvars));
+                let length = series.numerator.len() + shift;
+                let resize = if left.numerator.capacity() < length {
+                    dense_bytes(length)
+                } else {
+                    0
+                };
+                self.charge(series.estimated_heap_bytes().saturating_add(resize))?;
+                let sum = add_shifted(left, series, shift, self.limits)?;
+                self.held -= held;
+                self.finish(key, sum)
             }
         }
     }
 
-    fn expand(&mut self, frame: &mut Frame) -> Result<Step, HilbertError> {
-        self.charge(set_bytes(&frame.generators, self.nvars))?;
-        if let Some(known) = self.memo.get(&frame.generators) {
-            self.charge(series_bytes(known))?;
+    fn expand(&mut self, key: Vec<Monomial>) -> Result<Step, HilbertError> {
+        let bytes = set_bytes(&key, self.nvars);
+        self.charge(bytes)?;
+        if let Some(known) = self.memo.get(&key) {
+            self.charge(bytes.saturating_add(known.estimated_heap_bytes()))?;
             return Ok(Step::Up(known.clone()));
         }
-        if let Some(base) = self.base(&frame.generators)? {
-            self.remember(&frame.generators, &base);
-            return Ok(Step::Up(base));
+        if disjoint(&key, self.nvars) {
+            let base = self.product(&key, bytes)?;
+            return self.finish(key, base);
         }
-        let pivot = pivot(&frame.generators, self.nvars);
-        let plus = minimal(with_variable(&frame.generators, pivot, self.nvars));
-        let colon = minimal(colon_by_variable(&frame.generators, pivot));
-        debug_assert!(degree_sum(&plus) < degree_sum(&frame.generators));
-        debug_assert!(degree_sum(&colon) < degree_sum(&frame.generators));
-        frame.held = set_bytes(&plus, self.nvars).saturating_add(set_bytes(&colon, self.nvars));
-        self.live_bytes = self.live_bytes.saturating_add(frame.held);
-        frame.state = State::Left { colon };
+        let pivot = pivot(&key, self.nvars);
+        // Every generator that uses this variable is divisible by the pivot power.
+        let power = key
+            .iter()
+            .map(|m| m.exps[pivot])
+            .filter(|&exp| exp > 0)
+            .min()
+            .expect("the pivot occurs in a generator");
+        let stack_growth = if self.stack.len() == self.stack.capacity() {
+            self.stack
+                .capacity()
+                .saturating_mul(2)
+                .max(4)
+                .saturating_mul(size_of::<Pending>())
+        } else {
+            0
+        };
+        self.charge(bytes.saturating_mul(3).saturating_add(stack_growth))?;
+        let (plus, colon) = split(&key, pivot, power, self.nvars, self.limits)?;
+        debug_assert!(degree_sum(&plus) < degree_sum(&key));
+        debug_assert!(degree_sum(&colon) < degree_sum(&key));
+        self.held = self
+            .held
+            .saturating_add(bytes)
+            .saturating_add(set_bytes(&colon, self.nvars));
+        self.stack.push(Pending {
+            key,
+            shift: usize::from(power),
+            waiting: Waiting::Left { colon },
+        });
         Ok(Step::Down(plus))
     }
 
-    /// Hold the numerator of `generators` for a node that reaches the same
-    /// set again.
-    fn remember(&mut self, generators: &[Monomial], value: &[BigInt]) {
-        self.memo_bytes = self
-            .memo_bytes
-            .saturating_add(set_bytes(generators, self.nvars))
-            .saturating_add(series_bytes(value));
-        self.memo.insert(generators.to_vec(), value.to_vec());
+    fn finish(&mut self, key: Vec<Monomial>, series: HilbertSeries) -> Result<Step, HilbertError> {
+        let bytes = set_bytes(&key, self.nvars).saturating_add(series.estimated_heap_bytes());
+        // Only a descendant can be reached again.
+        if !self.stack.is_empty() {
+            self.held = self.held.saturating_add(bytes);
+            let growth = if self.memo.len() == self.memo.capacity() {
+                memo_bytes(self.memo.capacity().saturating_mul(2).max(3))
+            } else {
+                0
+            };
+            self.charge(series.estimated_heap_bytes().saturating_add(growth))?;
+            self.memo
+                .try_reserve(1)
+                .map_err(|_| HilbertError::MemoryLimitExceeded)?;
+            self.memo.insert(key, series.clone());
+        } else {
+            self.charge(bytes)?;
+        }
+        Ok(Step::Up(series))
     }
 
-    /// Report why the worklist stops at this step, or `None` to carry on.
-    ///
-    /// The count covers the sets and the numerators of the live nodes, the
-    /// memo table with its keys, the frames of the worklist, and `extra`,
-    /// which is what the caller is about to allocate. The numerators are
-    /// the large values, so a count of the sets alone would not bound what
-    /// the worklist holds.
     fn charge(&self, extra: usize) -> Result<(), HilbertError> {
         if let Some(stop) = self.limits.stop() {
-            return Err(HilbertError::from(stop));
+            return Err(stop.into());
         }
-        if let Some(limit) = self.limits.memory {
-            let bytes = self
-                .live_bytes
-                .saturating_add(self.memo_bytes)
-                .saturating_add(self.frames.saturating_mul(size_of::<Frame>()))
-                .saturating_add(extra);
-            if bytes > limit {
-                return Err(HilbertError::MemoryLimitExceeded);
-            }
+        let stack = self.stack.capacity().saturating_mul(size_of::<Pending>());
+        let total = self
+            .held
+            .saturating_add(stack)
+            .saturating_add(memo_bytes(self.memo.capacity()))
+            .saturating_add(extra);
+        if self.limits.memory.is_some_and(|limit| total > limit) {
+            return Err(HilbertError::MemoryLimitExceeded);
         }
         Ok(())
     }
 
-    /// The numerator from a base case, or `None` when the node splits.
-    ///
-    /// Every vector here is charged before it is allocated. The degree of
-    /// one generator sets the length, and it reaches 65,535.
-    fn base(&self, generators: &[Monomial]) -> Result<Option<Vec<BigInt>>, HilbertError> {
+    /// Disjoint supports give a regular sequence. Each factor 1 - t^d
+    /// removes one pole at t = 1 and multiplies the multiplicity by d.
+    fn product(&self, generators: &[Monomial], held: usize) -> Result<HilbertSeries, HilbertError> {
         if generators.iter().any(|m| m.deg == 0) {
-            return Ok(Some(Vec::new()));
+            return Ok(HilbertSeries {
+                numerator: Vec::new(),
+                denominator_power: self.nvars,
+                invariants: None,
+            });
         }
-        match generators {
-            [] => return Ok(Some(vec![BigInt::one()])),
-            [only] => return self.one_minus_power(only.deg, 0).map(Some),
-            _ => {}
-        }
-        let Some(degrees) = pure_power_degrees(generators) else {
-            return Ok(None);
-        };
-        let mut product = vec![BigInt::one()];
-        for degree in degrees {
-            let held = series_bytes(&product);
-            let factor = self.one_minus_power(degree, held)?;
-            product = self.multiply(
-                &product,
-                &factor,
-                held.saturating_add(series_bytes(&factor)),
-            )?;
-        }
-        Ok(Some(product))
-    }
-
-    /// `1 - t^degree` as a dense coefficient vector.
-    ///
-    /// `held` is the bytes the caller holds that the meters do not count
-    /// yet.
-    fn one_minus_power(&self, degree: u32, held: usize) -> Result<Vec<BigInt>, HilbertError> {
-        let length = degree as usize + 1;
+        // Each variable contributes at most one u16 exponent to the sum.
+        let length = degree_sum(generators) as usize + 1;
         self.charge(held.saturating_add(dense_bytes(length)))?;
-        let mut coefficients = vec![BigInt::zero(); length];
-        coefficients[0] = BigInt::one();
-        coefficients[degree as usize] -= 1;
-        Ok(trim(coefficients))
-    }
-
-    /// The product of two dense coefficient vectors.
-    ///
-    /// `held` is the bytes the caller holds that the meters do not count
-    /// yet. The loop reads the deadline once every `TICK` products.
-    fn multiply(
-        &self,
-        left: &[BigInt],
-        right: &[BigInt],
-        held: usize,
-    ) -> Result<Vec<BigInt>, HilbertError> {
-        if left.is_empty() || right.is_empty() {
-            return Ok(Vec::new());
-        }
-        let length = left.len() + right.len() - 1;
-        self.charge(held.saturating_add(dense_bytes(length)))?;
-        let mut product = vec![BigInt::zero(); length];
-        let mut index = 0usize;
-        for (offset, a) in left.iter().enumerate() {
-            for (shift, b) in right.iter().enumerate() {
-                if let Some(stop) = self.limits.stop_every(index) {
-                    return Err(HilbertError::from(stop));
+        let mut numerator = vec![BigInt::zero(); length];
+        numerator[0] = BigInt::one();
+        let mut degree = 0;
+        let mut stride = 0usize;
+        let mut multiplicity = BigInt::one();
+        let mut bytes = held
+            .saturating_add(dense_bytes(length))
+            .saturating_add(limb_bytes(&numerator[0]));
+        for generator in generators {
+            let shift = generator.deg as usize;
+            multiplicity *= shift;
+            // All source exponents are multiples of the old gcd.
+            for (step, i) in (0..degree + 1).step_by(stride.max(1)).rev().enumerate() {
+                if let Some(stop) = self.limits.stop_every(step) {
+                    return Err(stop.into());
                 }
-                index += 1;
-                product[offset + shift] += a * b;
+                let (before, after) = numerator.split_at_mut(i + shift);
+                let (target, source) = (&mut after[0], &before[i]);
+                if self.limits.memory.is_some() {
+                    let old = limb_bytes(target);
+                    let growth = limb_bytes(source).saturating_sub(old).saturating_add(8);
+                    self.charge(
+                        bytes
+                            .saturating_add(growth)
+                            .saturating_add(limb_bytes(&multiplicity)),
+                    )?;
+                    *target -= source;
+                    bytes = bytes.saturating_sub(old).saturating_add(limb_bytes(target));
+                } else {
+                    *target -= source;
+                }
             }
+            stride = stride.gcd(&shift);
+            degree += shift;
         }
-        Ok(trim(product))
+        Ok(HilbertSeries {
+            numerator,
+            denominator_power: self.nvars,
+            invariants: Some((self.nvars - generators.len(), multiplicity)),
+        })
     }
-}
-
-/// The minimal generators of the ideal `generators` generates, sorted
-/// ascending under grevlex.
-fn minimal(mut generators: Vec<Monomial>) -> Vec<Monomial> {
-    generators.sort();
-    generators.dedup();
-    let mut minimal = Vec::with_capacity(generators.len());
-    for (index, candidate) in generators.iter().enumerate() {
-        let divided = generators
-            .iter()
-            .enumerate()
-            .any(|(other, m)| other != index && m.divides(candidate));
-        if !divided {
-            minimal.push(candidate.clone());
-        }
-    }
-    minimal
 }
 
 /// The variable to split on.
@@ -572,49 +527,71 @@ fn pure_power(m: &Monomial) -> Option<usize> {
     variable
 }
 
-/// The degrees of the generators when every one is a pure power of its own
-/// variable, and `None` otherwise.
-fn pure_power_degrees(generators: &[Monomial]) -> Option<Vec<u32>> {
-    let mut variables = Vec::with_capacity(generators.len());
-    let mut degrees = Vec::with_capacity(generators.len());
+fn disjoint(generators: &[Monomial], nvars: usize) -> bool {
+    let mut seen = vec![false; nvars];
     for m in generators {
-        let variable = pure_power(m)?;
-        if variables.contains(&variable) {
-            return None;
-        }
-        variables.push(variable);
-        degrees.push(m.deg);
-    }
-    Some(degrees)
-}
-
-/// The generators of `L + (x_j)`.
-fn with_variable(generators: &[Monomial], pivot: usize, nvars: usize) -> Vec<Monomial> {
-    let mut result: Vec<Monomial> = generators
-        .iter()
-        .filter(|m| m.exps[pivot] == 0)
-        .cloned()
-        .collect();
-    let mut variable = Monomial::one(nvars);
-    variable.exps[pivot] = 1;
-    variable.deg = 1;
-    result.push(variable);
-    result
-}
-
-/// The generators of `L : x_j`.
-fn colon_by_variable(generators: &[Monomial], pivot: usize) -> Vec<Monomial> {
-    generators
-        .iter()
-        .map(|m| {
-            let mut quotient = m.clone();
-            if quotient.exps[pivot] > 0 {
-                quotient.exps[pivot] -= 1;
-                quotient.deg -= 1;
+        for (i, &exp) in m.exps.iter().enumerate() {
+            if exp > 0 && std::mem::replace(&mut seen[i], true) {
+                return false;
             }
-            quotient
-        })
-        .collect()
+        }
+    }
+    true
+}
+
+/// The minimal generators of L + (x^r) and L : x^r for the least positive
+/// pivot exponent r. Dividing every x-multiple by x^r preserves their
+/// mutual nondivisibility. Only the unchanged generators can become redundant.
+fn split(
+    generators: &[Monomial],
+    pivot: usize,
+    power: u16,
+    nvars: usize,
+    limits: &ComputeLimits,
+) -> Result<(Vec<Monomial>, Vec<Monomial>), HilbertError> {
+    let mut plus = Vec::with_capacity(generators.len());
+    let mut colon = Vec::with_capacity(generators.len());
+    for (i, m) in generators.iter().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(stop.into());
+        }
+        if m.exps[pivot] == 0 {
+            plus.push(m.clone());
+        } else {
+            let mut quotient = m.clone();
+            quotient.exps[pivot] -= power;
+            quotient.deg -= u32::from(power);
+            colon.push(quotient);
+        }
+    }
+    let divided = colon.len();
+    for m in &plus {
+        if !has_divisor(&colon[..divided], m, limits)? {
+            colon.push(m.clone());
+        }
+    }
+    let mut variable = Monomial::one(nvars);
+    variable.exps[pivot] = power;
+    variable.deg = u32::from(power);
+    plus.insert(plus.partition_point(|m| m < &variable), variable);
+    colon.sort_unstable();
+    Ok((plus, colon))
+}
+
+fn has_divisor(
+    rows: &[Monomial],
+    m: &Monomial,
+    limits: &ComputeLimits,
+) -> Result<bool, HilbertError> {
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(stop.into());
+        }
+        if row.divides(m) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The termination measure: the sum of the degrees of the minimal
@@ -623,34 +600,37 @@ fn degree_sum(generators: &[Monomial]) -> u64 {
     generators.iter().map(|m| u64::from(m.deg)).sum()
 }
 
-/// `left + t * right`.
-fn add_shifted(mut left: Vec<BigInt>, right: &[BigInt]) -> Vec<BigInt> {
-    if left.len() < right.len() + 1 {
-        left.resize(right.len() + 1, BigInt::zero());
+/// In H_left + t^shift H_right the larger pole order determines the
+/// dimension. At equal orders the positive leading coefficients add,
+/// since the shift evaluates to one at t = 1.
+fn add_shifted(
+    mut left: HilbertSeries,
+    right: HilbertSeries,
+    shift: usize,
+    limits: &ComputeLimits,
+) -> Result<HilbertSeries, HilbertError> {
+    match left.dimension().cmp(&right.dimension()) {
+        std::cmp::Ordering::Less => left.invariants = right.invariants,
+        std::cmp::Ordering::Equal => {
+            if let (Some((_, a)), Some((_, b))) = (&mut left.invariants, right.invariants) {
+                *a += b;
+            }
+        }
+        std::cmp::Ordering::Greater => {}
     }
-    for (index, coeff) in right.iter().enumerate() {
-        left[index + 1] += coeff;
+    let length = right.numerator.len() + shift;
+    if left.numerator.len() < length {
+        left.numerator.reserve_exact(length - left.numerator.len());
+        left.numerator.resize_with(length, BigInt::zero);
     }
-    trim(left)
-}
-
-/// The quotient of `numerator` by `1 - t`, or `None` when the division
-/// leaves a remainder.
-///
-/// The quotient is the running sum of the coefficients, and the division
-/// is exact exactly when the last running sum, which is the value at
-/// `t = 1`, is zero.
-fn divide_by_one_minus_t(numerator: &[BigInt]) -> Option<Vec<BigInt>> {
-    let mut quotient = Vec::with_capacity(numerator.len());
-    let mut running = BigInt::zero();
-    for coeff in numerator {
-        running += coeff;
-        quotient.push(running.clone());
+    for (index, coeff) in right.numerator.into_iter().enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(stop.into());
+        }
+        left.numerator[index + shift] += coeff;
     }
-    match quotient.pop() {
-        Some(last) if last.is_zero() => Some(trim(quotient)),
-        _ => None,
-    }
+    left.numerator = trim(left.numerator);
+    Ok(left)
 }
 
 /// Drop the trailing zero coefficients, so one polynomial has one vector.
@@ -676,29 +656,21 @@ fn binomial(a: usize, b: usize) -> BigInt {
     value
 }
 
-/// The bytes a set of minimal generators holds.
-fn set_bytes(generators: &[Monomial], nvars: usize) -> usize {
-    generators
-        .len()
-        .saturating_mul(size_of::<Monomial>().saturating_add(heap_exps_bytes(nvars)))
+fn generators_bytes(count: usize, nvars: usize) -> usize {
+    count.saturating_mul(size_of::<Monomial>().saturating_add(heap_exps_bytes(nvars)))
 }
 
-/// The bytes a dense coefficient vector of `length` coefficients holds.
-///
-/// It is the projection [`Recursion::charge`] takes before the vector
-/// exists. [`series_bytes`] reads the built vector and adds the limbs of
-/// every coefficient that spilled to the heap.
+fn set_bytes(generators: &Vec<Monomial>, nvars: usize) -> usize {
+    generators
+        .capacity()
+        .saturating_mul(size_of::<Monomial>())
+        .saturating_add(generators.len().saturating_mul(heap_exps_bytes(nvars)))
+}
+
+fn memo_bytes(capacity: usize) -> usize {
+    capacity.saturating_mul(size_of::<(Vec<Monomial>, HilbertSeries)>())
+}
+
 fn dense_bytes(length: usize) -> usize {
     length.saturating_mul(size_of::<BigInt>())
-}
-
-/// The bytes one numerator holds.
-///
-/// Each coefficient counts by the estimate of `DomainOps::heap_bytes`:
-/// the used bits rounded up to whole limbs.
-fn series_bytes(coefficients: &[BigInt]) -> usize {
-    coefficients.iter().fold(
-        coefficients.len().saturating_mul(size_of::<BigInt>()),
-        |bytes, coeff| bytes.saturating_add(limb_bytes(coeff)),
-    )
 }

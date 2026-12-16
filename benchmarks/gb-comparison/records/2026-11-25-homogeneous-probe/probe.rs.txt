@@ -1,0 +1,438 @@
+//! Throwaway measurement probe for the homogeneous check. Not shipped.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+
+use crate::compute::{ComputeLimits, ComputeOptions, RationalOptions};
+use crate::normal_form::{check_basis, normal_form};
+use crate::poly::Polynomial;
+use crate::ring::field::{is_prime, residue};
+use crate::ring::rational::ClearedPolynomial;
+use crate::ring::{Coefficient, PolynomialRing, PrimeField, Rationals};
+use crate::{Budget, GroebnerBasis};
+
+const CAP: Duration = Duration::from_secs(300);
+
+type Rat = Polynomial<Rationals>;
+
+fn say(inst: &str, key: &str, value: impl std::fmt::Display) {
+    println!("PROBE\t{inst}\t{key}\t{value}");
+}
+
+fn hwm_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn limits() -> ComputeLimits {
+    ComputeLimits::of_budget(&Budget::new().timeout(CAP))
+}
+
+fn secs(d: Duration) -> String {
+    format!("{:.6}", d.as_secs_f64())
+}
+
+fn stats(g: &[Rat]) -> (usize, usize, u64) {
+    let mut terms = 0;
+    let mut bits = 0;
+    for p in g {
+        for (c, _) in p.terms() {
+            terms += 1;
+            bits = bits.max(c.numer().bits()).max(c.denom().bits());
+        }
+    }
+    (g.len(), terms, bits)
+}
+
+/// A generator as `(coefficient, exponents)` terms.
+type RawPoly = Vec<(BigRational, Vec<u16>)>;
+
+fn load_sylq(name: &str) -> (usize, Vec<RawPoly>) {
+    let path = format!(
+        "{}/benchmarks/gb-comparison/inputs/{name}.sylq",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = fs::read_to_string(path).expect("input file");
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let nvars: usize = lines.next().unwrap().trim().parse().unwrap();
+    let polys = lines
+        .map(|line| {
+            line.trim()
+                .split(';')
+                .map(|term| {
+                    let mut parts = term.split(',');
+                    let coeff = parts.next().unwrap();
+                    let c = match coeff.split_once('/') {
+                        Some((n, d)) => BigRational::new(
+                            n.parse::<BigInt>().unwrap(),
+                            d.parse::<BigInt>().unwrap(),
+                        ),
+                        None => BigRational::from_integer(coeff.parse::<BigInt>().unwrap()),
+                    };
+                    let exps: Vec<u16> = parts.map(|e| e.parse().unwrap()).collect();
+                    assert_eq!(exps.len(), nvars);
+                    (c, exps)
+                })
+                .collect()
+        })
+        .collect();
+    (nvars, polys)
+}
+
+fn homogenize(polys: &[RawPoly]) -> Vec<RawPoly> {
+    polys
+        .iter()
+        .map(|p| {
+            let top = p
+                .iter()
+                .map(|(_, e)| e.iter().map(|&x| u32::from(x)).sum::<u32>())
+                .max()
+                .unwrap();
+            p.iter()
+                .map(|(c, e)| {
+                    let d: u32 = e.iter().map(|&x| u32::from(x)).sum();
+                    let mut e = e.clone();
+                    e.push(u16::try_from(top - d).unwrap());
+                    (c.clone(), e)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn names(n: usize, with_h: bool) -> Vec<String> {
+    let mut v: Vec<String> = (0..n).map(|i| format!("x{i}")).collect();
+    if with_h {
+        v.push("h".into());
+    }
+    v
+}
+
+fn build(vars: &[String], raw: &[RawPoly]) -> (PolynomialRing<Rationals>, Vec<Rat>) {
+    let ring = PolynomialRing::rationals(vars.iter().map(String::as_str)).unwrap();
+    let polys = raw
+        .iter()
+        .map(|p| {
+            ring.polynomial(
+                p.iter()
+                    .map(|(c, e)| (Coefficient::Rational(c.clone()), e.clone())),
+            )
+            .unwrap()
+        })
+        .collect();
+    (ring, polys)
+}
+
+fn lm_divides_some(g: &Rat, by: &[Polynomial<PrimeField>]) -> bool {
+    by.iter().any(|h| h.lm().unwrap().divides(g.lm().unwrap()))
+}
+
+fn driver(
+    inst: &str,
+    label: &str,
+    ring: &PolynomialRing<Rationals>,
+    gens: &[Rat],
+) -> Option<(crate::Ideal<Rationals>, GroebnerBasis<Rationals>)> {
+    let ideal = ring.ideal(gens.iter().cloned()).unwrap();
+    let t = Instant::now();
+    let opts = RationalOptions::new().compute(ComputeOptions::new().timeout(CAP));
+    let result = ideal.groebner_basis(opts);
+    let d = t.elapsed();
+    match result {
+        Ok(g) => {
+            let (n, terms, bits) = stats(&g);
+            say(inst, &format!("{label}.driver_s"), secs(d));
+            say(inst, &format!("{label}.size"), n);
+            say(inst, &format!("{label}.terms"), terms);
+            say(inst, &format!("{label}.max_bits"), bits);
+            say(
+                inst,
+                &format!("{label}.established"),
+                format!("{:?}", g.lift().map(|l| l.established)),
+            );
+            say(inst, &format!("{label}.hwm_kib_after_driver"), hwm_kib());
+            Some((ideal, g))
+        }
+        Err(e) => {
+            say(
+                inst,
+                &format!("{label}.driver"),
+                format!("DNF {e:?} after {}", secs(d)),
+            );
+            None
+        }
+    }
+}
+
+/// Steps 2 to 5 on a homogeneous input with its driver basis `g`.
+fn check_steps(
+    inst: &str,
+    ring: &PolynomialRing<Rationals>,
+    gens: &[Rat],
+    g: &GroebnerBasis<Rationals>,
+) {
+    let t = Instant::now();
+    let r = check_basis(ring, g, &limits());
+    say(inst, "step2.shape_t2_s", secs(t.elapsed()));
+    say(inst, "step2.result", format!("{r:?}"));
+
+    let t = Instant::now();
+    let mut nonzero = 0usize;
+    let mut stopped = None;
+    for f in gens {
+        match normal_form(g, f, &limits()) {
+            Ok(r) => nonzero += usize::from(!r.is_zero()),
+            Err(e) => {
+                stopped = Some(format!("{e:?}"));
+                break;
+            }
+        }
+    }
+    say(inst, "step3.t1_s", secs(t.elapsed()));
+    say(inst, "step3.nonzero", nonzero);
+    say(
+        inst,
+        "step3.stopped",
+        stopped.unwrap_or_else(|| "none".into()),
+    );
+
+    let t = Instant::now();
+    let lim = ComputeLimits::default();
+    let cleared: Vec<ClearedPolynomial> = gens
+        .iter()
+        .filter(|f| !f.is_zero())
+        .map(|f| ClearedPolynomial::of(f, &lim).unwrap())
+        .collect();
+    let mut candidate = 2_147_483_647u64;
+    let mut skipped = 0usize;
+    let p = loop {
+        if is_prime(candidate) {
+            let usable = cleared.iter().all(|f| {
+                f.leading_coefficient()
+                    .is_none_or(|c| residue(c, candidate) != 0)
+            });
+            if usable {
+                break candidate;
+            }
+            skipped += 1;
+        }
+        candidate -= 2;
+    };
+    let pf = PolynomialRing::prime_field(p, ring.variables().iter().map(String::as_str)).unwrap();
+    let images: Vec<_> = cleared.iter().map(|c| c.image(&pf)).collect();
+    let ideal_p = pf.ideal(images).unwrap();
+    let prep = t.elapsed();
+    let t = Instant::now();
+    let certified = ideal_p.groebner_basis_certified(ComputeOptions::new().timeout(CAP));
+    let t4 = t.elapsed();
+    say(inst, "step4.prime", p);
+    say(inst, "step4.primes_skipped_by_usable", skipped);
+    say(inst, "step4.clear_image_s", secs(prep));
+    say(inst, "step4.certified_s", secs(t4));
+    say(inst, "step4.total_s", secs(prep + t4));
+    match certified {
+        Ok(c) => {
+            let hp = c.basis();
+            let unlucky = g.iter().filter(|x| !lm_divides_some(x, hp)).count();
+            say(inst, "step4.cert_bytes", c.certificate().len());
+            say(inst, "step4.hp_size", hp.len());
+            say(inst, "step4.lm_not_divisible", unlucky);
+            say(inst, "step4.lucky", unlucky == 0);
+            let t = Instant::now();
+            let v = crate::verify::verify(c.certificate());
+            say(inst, "step5.verify_s", secs(t.elapsed()));
+            say(
+                inst,
+                "step5.result",
+                match &v {
+                    Ok(_) => "accepted".to_string(),
+                    Err(e) => format!("rejected {e:?}"),
+                },
+            );
+        }
+        Err(e) => say(inst, "step4.certified", format!("DNF {e:?}")),
+    }
+    say(inst, "hwm_kib_final", hwm_kib());
+}
+
+fn baseline(inst: &str, ideal: &crate::Ideal<Rationals>, g: &GroebnerBasis<Rationals>) {
+    let t = Instant::now();
+    let r = ideal.check_basis_equality(g, Budget::new().timeout(CAP).memory_limit(16 << 30));
+    say(inst, "step6.equality_s", secs(t.elapsed()));
+    say(
+        inst,
+        "step6.result",
+        match r {
+            Ok(_) => "equal".to_string(),
+            Err(e) => format!("DNF {e:?}"),
+        },
+    );
+    say(inst, "hwm_kib_final", hwm_kib());
+}
+
+fn run_homogeneous(
+    inst: &str,
+    ring: PolynomialRing<Rationals>,
+    gens: Vec<Rat>,
+    with_baseline: bool,
+) {
+    say(
+        inst,
+        "mode",
+        if with_baseline { "baseline" } else { "check" },
+    );
+    let Some((ideal, g)) = driver(inst, "G", &ring, &gens) else {
+        return;
+    };
+    if with_baseline {
+        baseline(inst, &ideal, &g);
+    } else {
+        check_steps(inst, &ring, &gens, &g);
+    }
+}
+
+fn run_affine(inst: &str, file: &str) {
+    let (n, raw) = load_sylq(file);
+    let (aring, agens) = build(&names(n, false), &raw);
+    let Some((_, g)) = driver(inst, "G", &aring, &agens) else {
+        return;
+    };
+    let (hring, hgens) = build(&names(n, true), &homogenize(&raw));
+    let Some((_, h)) = driver(inst, "H", &hring, &hgens) else {
+        return;
+    };
+    check_steps(inst, &hring, &hgens, &h);
+
+    let t = Instant::now();
+    let dehom: Vec<Rat> = h
+        .iter()
+        .map(|p| {
+            aring
+                .polynomial(
+                    p.terms()
+                        .map(|(c, e)| (Coefficient::Rational(c.clone()), e[..n].to_vec())),
+                )
+                .unwrap()
+        })
+        .collect();
+    let mut nonzero = 0usize;
+    let mut stopped = None;
+    for x in g.iter() {
+        match normal_form(&dehom, x, &limits()) {
+            Ok(r) => nonzero += usize::from(!r.is_zero()),
+            Err(e) => {
+                stopped = Some(format!("{e:?}"));
+                break;
+            }
+        }
+    }
+    let uncovered = dehom
+        .iter()
+        .filter(|d| !g.iter().any(|x| x.lm().unwrap().divides(d.lm().unwrap())))
+        .count();
+    say(inst, "dehom.s", secs(t.elapsed()));
+    say(inst, "dehom.g_nonzero_mod_h", nonzero);
+    say(inst, "dehom.lm_not_divisible", uncovered);
+    say(
+        inst,
+        "dehom.stopped",
+        stopped.unwrap_or_else(|| "none".into()),
+    );
+    say(inst, "hwm_kib_final", hwm_kib());
+}
+
+fn hom_from_file(inst: &str, file: &str, with_baseline: bool) {
+    let (n, raw) = load_sylq(file);
+    let (ring, gens) = build(&names(n, true), &homogenize(&raw));
+    run_homogeneous(inst, ring, gens, with_baseline);
+}
+
+fn twisted_cubic(inst: &str, with_baseline: bool) {
+    let ring = PolynomialRing::rationals(["a", "b", "c", "d"]).unwrap();
+    let gens = ["a*c - b^2", "a*d - b*c", "b*d - c^2"]
+        .iter()
+        .map(|s| ring.parse_polynomial(s).unwrap())
+        .collect();
+    run_homogeneous(inst, ring, gens, with_baseline);
+}
+
+fn minors(inst: &str, with_baseline: bool) {
+    let vars: Vec<String> = (1..=3)
+        .flat_map(|i| (1..=4).map(move |j| format!("m{i}{j}")))
+        .collect();
+    let ring = PolynomialRing::rationals(vars.iter().map(String::as_str)).unwrap();
+    let mut gens = Vec::new();
+    for i in 1..=3 {
+        for j in (i + 1)..=3 {
+            for k in 1..=4 {
+                for l in (k + 1)..=4 {
+                    let s = format!("m{i}{k}*m{j}{l} - m{i}{l}*m{j}{k}");
+                    gens.push(ring.parse_polynomial(&s).unwrap());
+                }
+            }
+        }
+    }
+    assert_eq!(gens.len(), 18);
+    run_homogeneous(inst, ring, gens, with_baseline);
+}
+
+macro_rules! hom_tests {
+    ($($check:ident, $base:ident, $inst:literal, $body:expr;)*) => {$(
+        #[test]
+        #[ignore]
+        fn $check() {
+            let run: fn(&str, bool) = $body;
+            run($inst, false);
+        }
+        #[test]
+        #[ignore]
+        fn $base() {
+            let run: fn(&str, bool) = $body;
+            run($inst, true);
+        }
+    )*};
+}
+
+hom_tests! {
+    twisted_cubic_check, twisted_cubic_baseline, "twisted-cubic", twisted_cubic;
+    minors_check, minors_baseline, "minors-3x4", minors;
+    katsura5_check, katsura5_baseline, "hom-katsura-5", |i, b| hom_from_file(i, "katsura-5-q", b);
+    katsura6_check, katsura6_baseline, "hom-katsura-6", |i, b| hom_from_file(i, "katsura-6-q", b);
+    cyclic5_check, cyclic5_baseline, "hom-cyclic-5", |i, b| hom_from_file(i, "cyclic-5-q", b);
+    noon4_check, noon4_baseline, "hom-noon-4", |i, b| hom_from_file(i, "noon-4-q", b);
+    cyclic6_check, cyclic6_baseline, "hom-cyclic-6", |i, b| hom_from_file(i, "cyclic-6-q", b);
+}
+
+#[test]
+#[ignore]
+fn affine_katsura5() {
+    run_affine("affine-katsura-5", "katsura-5-q");
+}
+
+#[test]
+#[ignore]
+fn affine_cyclic5() {
+    run_affine("affine-cyclic-5", "cyclic-5-q");
+}
+
+#[test]
+#[ignore]
+fn affine_noon4() {
+    run_affine("affine-noon-4", "noon-4-q");
+}
+
+#[test]
+#[ignore]
+fn affine_eco8() {
+    run_affine("affine-eco-8", "eco-8-q");
+}

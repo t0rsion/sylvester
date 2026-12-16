@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, v0.3, v0.4]
+    branches: [main, v0.3, v0.4, v0.5]
   pull_request:
   workflow_dispatch:
 
@@ -106,6 +106,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - run: cargo +1.92.0 test --release --test differential --locked -- --ignored
       - run: cargo +1.92.0 test --release --test f4_engine --locked -- --ignored
+      - run: cargo +1.92.0 test --release --test adversarial --locked -- --ignored
 
   msrv:
     runs-on: ubuntu-latest
@@ -168,22 +169,14 @@ jobs:
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install pytest
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/dist/*.whl
           cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/wheel-venv/bin/python" - <<'PY'
-          from importlib import metadata
-
-          import sylvester
-
-          assert metadata.version("sylvester") == sylvester.__version__
-          ring = sylvester.PolynomialRing.prime_field(32003, ["x"])
-          basis = ring.ideal([ring.parse("x^2 + 1")]).groebner_basis()
-          assert str(basis[0]) == "x^2 + 1"
-          PY
+          "$RUNNER_TEMP/wheel-venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/check-install.py"
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/sylvester-py/tests"
       - name: Test the installed source distribution
         run: |
           python -m venv "$RUNNER_TEMP/sdist-venv"
           "$RUNNER_TEMP/sdist-venv/bin/python" -m pip install pytest "$RUNNER_TEMP"/dist/*.tar.gz
           cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/sdist-venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/check-install.py"
           "$RUNNER_TEMP/sdist-venv/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/sylvester-py/tests"
 
   python-sympy:

@@ -1,7 +1,6 @@
 """The certified path and the independent verifier."""
 
 import pytest
-
 import sylvester
 
 

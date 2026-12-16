@@ -8,11 +8,10 @@
 //! monomials from a slice, so it does not depend on the basis
 //! representation.
 
+use std::num::NonZeroU32;
+
 use super::monomial::{Lanes, MonomialId, MonomialTable, intern_from, lcm_into};
 use super::{Deadline, F4Error};
-
-/// The slot of a basis element that is not a candidate of this update.
-const NO_SLOT: u32 = u32::MAX;
 
 /// One critical pair.
 ///
@@ -51,17 +50,6 @@ pub(crate) struct PairCounters {
     pub(crate) criterion_f: u64,
 }
 
-/// The limits [`PairSet::take_lowest_degree`] reads.
-///
-/// `max_batch_pairs` caps one batch, so one degree class cannot build a
-/// matrix past the memory budget. The default is no cap. A cap of 0 acts
-/// as 1, because an empty batch would stall the run loop.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SelectOptions {
-    /// The largest number of pairs one batch takes, or `None` for no cap.
-    pub(crate) max_batch_pairs: Option<usize>,
-}
-
 /// One candidate pair `(i, t)` of one update.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
@@ -69,20 +57,20 @@ struct Candidate {
     lcm: MonomialId,
     /// The other basis index.
     i: u32,
-    /// Whether the two leading monomials share no variable.
-    coprime: bool,
-    /// Whether a criterion has dropped this candidate.
-    dropped: bool,
+    /// The total degree of `lcm`.
+    deg: u32,
 }
 
 /// The queued critical pairs of one run.
 pub(crate) struct PairSet {
     pairs: Vec<Pair>,
+    /// Upper bound on queued lcm degrees. Deletions and retries can
+    /// leave it high. A retry only restores previously queued pairs.
+    max_degree: u32,
     counters: PairCounters,
     candidates: Vec<Candidate>,
-    /// The candidate slot of each basis index, or [`NO_SLOT`]. Reused
-    /// across updates, cleared at the end of each one.
-    slot_of: Vec<u32>,
+    /// The degree plus one of each candidate's lcm, including coprime candidates.
+    candidate_degrees: Vec<Option<NonZeroU32>>,
 }
 
 impl Default for PairSet {
@@ -96,23 +84,27 @@ impl PairSet {
     pub(crate) fn new() -> Self {
         PairSet {
             pairs: Vec::new(),
+            max_degree: 0,
             counters: PairCounters::default(),
             candidates: Vec::new(),
-            slot_of: Vec::new(),
+            candidate_degrees: Vec::new(),
         }
     }
 
     /// The number of queued pairs.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.pairs.len()
     }
 
     /// Report whether the queue is empty.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }
 
     /// The queued pairs, in queue order.
+    #[cfg(test)]
     pub(crate) fn pairs(&self) -> &[Pair] {
         &self.pairs
     }
@@ -155,7 +147,11 @@ impl PairSet {
                     .capacity()
                     .saturating_mul(size_of::<Candidate>()),
             )
-            .saturating_add(self.slot_of.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                self.candidate_degrees
+                    .capacity()
+                    .saturating_mul(size_of::<Option<NonZeroU32>>()),
+            )
     }
 
     /// Run the Gebauer-Moller update for the new element `t`.
@@ -166,8 +162,8 @@ impl PairSet {
     /// Retirement runs after this call, so an element this update names is
     /// still live here (design section 3.3).
     ///
-    /// Candidate lcms go into `ws`, which this call clears when it
-    /// finishes. The lcm of a surviving pair moves into `table`.
+    /// Noncoprime candidate lcms go into `ws`, which this call clears when
+    /// it finishes. The lcm of a surviving pair moves into `table`.
     pub(crate) fn update<L: Lanes>(
         &mut self,
         table: &mut MonomialTable<L>,
@@ -178,16 +174,17 @@ impl PairSet {
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
         self.generate(table, ws, leads, live, t, clock)?;
-        self.criterion_b(table, ws, leads, t, clock)?;
+        // Criterion B needs two strictly smaller lcms, each divisible
+        // by the new lead.
+        if table.degree(leads[t as usize]) < self.max_degree {
+            self.criterion_b(table, leads[t as usize], clock)?;
+        }
         self.sort_candidates(ws);
-        self.criterion_m(ws, clock)?;
-        self.criterion_f();
+        self.filter_candidates(ws, clock)?;
         self.queue_survivors(table, ws, t)?;
 
-        // Step 3 dropped the coprime candidates, so the live set, not the
-        // candidate array, names every slot step 1 took.
         for &i in live {
-            self.slot_of[i as usize] = NO_SLOT;
+            self.candidate_degrees[i as usize] = None;
         }
         self.candidates.clear();
         ws.clear();
@@ -205,50 +202,45 @@ impl PairSet {
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
         debug_assert!((t as usize) < leads.len(), "element t must have a lead");
-        if self.slot_of.len() < leads.len() {
-            self.slot_of.resize(leads.len(), NO_SLOT);
+        if self.candidate_degrees.len() < leads.len() {
+            self.candidate_degrees.resize(leads.len(), None);
         }
         let lm_t = leads[t as usize];
+        let deg_t = table.degree(lm_t);
         for &i in live {
             clock.tick()?;
             debug_assert_ne!(i, t, "the live set excludes the new element");
             let lm_i = leads[i as usize];
-            let lcm = lcm_into(ws, table, lm_i, lm_t)?;
-            let coprime = table.is_coprime(lm_i, lm_t);
-            self.slot_of[i as usize] = self.candidates.len() as u32;
-            self.candidates.push(Candidate {
-                lcm,
-                i,
-                coprime,
-                dropped: coprime,
-            });
+            let deg = if table.is_coprime(lm_i, lm_t) {
+                self.counters.product += 1;
+                table.degree(lm_i) + deg_t
+            } else {
+                let lcm = lcm_into(ws, table, lm_i, lm_t)?;
+                let deg = ws.degree(lcm);
+                self.candidates.push(Candidate { lcm, i, deg });
+                deg
+            };
+            self.candidate_degrees[i as usize] = NonZeroU32::new(deg + 1);
             self.counters.generated += 1;
-            self.counters.product += u64::from(coprime);
         }
         Ok(())
     }
 
     /// Step 2, criterion B over the old queue.
     ///
-    /// The third condition is the coverage guard. B deletes `(i, j)`
-    /// because `(i, t)` and `(j, t)` cover it, so both must be candidates
-    /// of this update. An endpoint retired before `t` arrived produces no
-    /// candidate, and without the guard B would name a pair that was never
-    /// formed.
+    /// B uses candidates `(i, t)` and `(j, t)` to cover `(i, j)`. An
+    /// endpoint retired before `t` arrived provides no candidate.
     fn criterion_b<L: Lanes>(
         &mut self,
-        table: &mut MonomialTable<L>,
-        ws: &mut MonomialTable<L>,
-        leads: &[MonomialId],
-        t: u32,
+        table: &MonomialTable<L>,
+        lm_t: MonomialId,
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
-        let lm_t = leads[t as usize];
         let mut kept = 0;
         for index in 0..self.pairs.len() {
             clock.tick()?;
             let pair = self.pairs[index];
-            if !self.deleted_by_b(table, ws, lm_t, pair)? {
+            if !self.deleted_by_b(table, lm_t, pair) {
                 self.pairs[kept] = pair;
                 kept += 1;
             }
@@ -261,87 +253,65 @@ impl PairSet {
     /// Report whether criterion B deletes the queued pair `pair`.
     fn deleted_by_b<L: Lanes>(
         &self,
-        table: &mut MonomialTable<L>,
-        ws: &mut MonomialTable<L>,
+        table: &MonomialTable<L>,
         lm_t: MonomialId,
         pair: Pair,
-    ) -> Result<bool, F4Error> {
-        if !table.divides(lm_t, pair.lcm) {
-            return Ok(false);
-        }
-        let (si, sj) = (self.slot_of[pair.i as usize], self.slot_of[pair.j as usize]);
-        if si == NO_SLOT || sj == NO_SLOT {
-            return Ok(false);
-        }
-        // Both candidate lcms and the queued lcm must be comparable, and a
-        // candidate lcm lives in ws. Moving the queued lcm into ws keeps the
-        // three in one table, so the divisibility test uses that table's
-        // masks.
-        let target = intern_from(ws, table, pair.lcm)?;
-        let (li, lj) = (
-            self.candidates[si as usize].lcm,
-            self.candidates[sj as usize].lcm,
-        );
-        Ok(proper_divisor(ws, li, target) && proper_divisor(ws, lj, target))
+    ) -> bool {
+        let (Some(di), Some(dj)) = (
+            self.candidate_degrees[pair.i as usize],
+            self.candidate_degrees[pair.j as usize],
+        ) else {
+            return false;
+        };
+        // When lm_t divides the queued lcm, both candidate lcms divide it.
+        // The stored degree plus one must fit for the division to be strict.
+        di.get() <= pair.deg && dj.get() <= pair.deg && table.divides(lm_t, pair.lcm)
     }
 
-    /// Step 3, drop the coprime candidates and sort what remains.
+    /// Step 3, sort the noncoprime candidates.
     fn sort_candidates<L: Lanes>(&mut self, ws: &MonomialTable<L>) {
-        self.candidates.retain(|candidate| !candidate.coprime);
         self.candidates
             .sort_unstable_by(|a, b| ws.cmp(a.lcm, b.lcm).then(a.i.cmp(&b.i)));
     }
 
-    /// Step 4, criterion M.
+    /// Steps 4 and 5, criteria M and F.
     ///
-    /// The witness set is the candidate array as step 3 left it, not the
-    /// array as M shrinks it. Strict divisibility is a strict partial
-    /// order, so a dropped candidate never justifies dropping its own
-    /// witness.
-    ///
-    /// The loop is quadratic in the candidate count, so it counts every
-    /// divisibility test against the clock, not every candidate.
-    fn criterion_m<L: Lanes>(
+    /// Every proper divisor precedes the current lcm in a lower degree.
+    /// A survivor divides each discarded lcm, so the retained prefix
+    /// supplies every witness M needs. Equal lcms are adjacent in index
+    /// order. F keeps the first unless M discards the whole group.
+    fn filter_candidates<L: Lanes>(
         &mut self,
         ws: &MonomialTable<L>,
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
-        for index in 0..self.candidates.len() {
-            let lcm = self.candidates[index].lcm;
-            let mut covered = false;
-            for other in 0..self.candidates.len() {
-                clock.tick()?;
-                if other != index && proper_divisor(ws, self.candidates[other].lcm, lcm) {
-                    covered = true;
-                    break;
-                }
-            }
-            if covered {
-                self.candidates[index].dropped = true;
-                self.counters.criterion_m += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Step 5, criterion F.
-    ///
-    /// The candidates are sorted by lcm and then by index, so candidates
-    /// with equal lcm are one run and the first survivor of the run has the
-    /// smallest index.
-    fn criterion_f(&mut self) {
-        let mut kept: Option<MonomialId> = None;
-        for candidate in &mut self.candidates {
-            if candidate.dropped {
+        let mut kept = 0;
+        let mut lower = 0;
+        let mut degree = 0;
+        'next: for index in 0..self.candidates.len() {
+            clock.tick()?;
+            let candidate = self.candidates[index];
+            let lcm = candidate.lcm;
+            if kept > 0 && self.candidates[kept - 1].lcm == lcm {
+                self.counters.criterion_f += 1;
                 continue;
             }
-            if kept == Some(candidate.lcm) {
-                candidate.dropped = true;
-                self.counters.criterion_f += 1;
-            } else {
-                kept = Some(candidate.lcm);
+            if candidate.deg > degree {
+                degree = candidate.deg;
+                lower = kept;
             }
+            for witness in &self.candidates[..lower] {
+                clock.tick()?;
+                if ws.divides(witness.lcm, lcm) {
+                    self.counters.criterion_m += 1;
+                    continue 'next;
+                }
+            }
+            self.candidates[kept] = candidate;
+            kept += 1;
         }
+        self.candidates.truncate(kept);
+        Ok(())
     }
 
     /// Step 6, queue the survivors.
@@ -351,16 +321,13 @@ impl PairSet {
         ws: &MonomialTable<L>,
         t: u32,
     ) -> Result<(), F4Error> {
-        for index in 0..self.candidates.len() {
-            let candidate = self.candidates[index];
-            if candidate.dropped {
-                continue;
-            }
+        for candidate in &self.candidates {
             debug_assert!(candidate.i < t, "t is the newest element");
             let lcm = intern_from(table, ws, candidate.lcm)?;
+            self.max_degree = self.max_degree.max(candidate.deg);
             self.pairs.push(Pair {
                 lcm,
-                deg: table.degree(lcm),
+                deg: candidate.deg,
                 i: candidate.i,
                 j: t,
             });
@@ -368,16 +335,10 @@ impl PairSet {
         Ok(())
     }
 
-    /// Take every pair of the lowest degree present, up to the cap.
-    ///
-    /// The batch is sorted by lcm and then by the two indices, so the
-    /// selection is a deterministic function of the queue. When the cap
-    /// splits the degree class, the pairs past the cap stay in the queue
-    /// and the next call takes them at the same degree.
+    /// Take the lowest degree class in lcm order, breaking ties by index.
     pub(crate) fn take_lowest_degree<L: Lanes>(
         &mut self,
         table: &MonomialTable<L>,
-        options: &SelectOptions,
     ) -> Option<Vec<Pair>> {
         let degree = self.pairs.iter().map(|pair| pair.deg).min()?;
         // Partitioning to the end and splitting there moves only the batch.
@@ -396,18 +357,8 @@ impl PairSet {
                 .then(a.i.cmp(&b.i))
                 .then(a.j.cmp(&b.j))
         });
-        if let Some(cap) = options.max_batch_pairs
-            && batch.len() > cap.max(1)
-        {
-            self.pairs.extend(batch.split_off(cap.max(1)));
-        }
         Some(batch)
     }
-}
-
-/// Report whether `a` divides `b` and differs from it.
-fn proper_divisor<L: Lanes>(table: &MonomialTable<L>, a: MonomialId, b: MonomialId) -> bool {
-    a != b && table.divides(a, b)
 }
 
 #[cfg(test)]
@@ -512,6 +463,19 @@ mod tests {
     }
 
     #[test]
+    fn criterion_m_counts_every_copy_of_a_covered_lcm() {
+        let mut fixture = Fixture::new(3);
+        for lead in [[2, 0, 0], [1, 1, 0], [2, 1, 0], [1, 0, 1], [1, 1, 1]] {
+            fixture.push(&lead);
+        }
+        let mut pairs = PairSet::new();
+        fixture.update(&mut pairs, &[0, 1, 2, 3], 4);
+        assert_eq!(fixture.queued(&pairs), vec![(1, 4)]);
+        assert_eq!(pairs.counters().criterion_m, 2);
+        assert_eq!(pairs.counters().criterion_f, 1);
+    }
+
+    #[test]
     fn criterion_b_deletes_a_covered_pair() {
         // Leads x^2*y and x*y^2, then x*y. The queued pair (0, 1) has lcm
         // x^2*y^2, which x*y divides, and the two new lcms x^2*y and x*y^2
@@ -528,6 +492,37 @@ mod tests {
 
         assert_eq!(fixture.queued(&pairs), vec![(0, 2), (1, 2)]);
         assert_eq!(pairs.counters().criterion_b, 1);
+    }
+
+    #[test]
+    fn criterion_b_requires_both_lcms_to_drop_in_degree() {
+        let mut fixture = Fixture::new(2);
+        fixture.push(&[2, 1]);
+        fixture.push(&[1, 2]);
+        let mut pairs = PairSet::new();
+        fixture.update(&mut pairs, &[0], 1);
+        fixture.push(&[0, 2]);
+        fixture.update(&mut pairs, &[0, 1], 2);
+        assert!(fixture.queued(&pairs).contains(&(0, 1)));
+        assert_eq!(pairs.counters().criterion_b, 0);
+    }
+
+    #[test]
+    fn criterion_b_checks_the_degree_of_a_coprime_candidate() {
+        for (y_degree, deleted) in [(1, true), (2, false)] {
+            let mut fixture = Fixture::new(3);
+            fixture.push(&[1, y_degree, 0]);
+            fixture.push(&[0, 2, 1]);
+            let mut pairs = PairSet::new();
+            fixture.update(&mut pairs, &[0], 1);
+
+            fixture.push(&[0, 0, 1]);
+            fixture.update(&mut pairs, &[0, 1], 2);
+
+            assert_eq!(fixture.queued(&pairs).contains(&(0, 1)), !deleted);
+            assert_eq!(pairs.counters().criterion_b, u64::from(deleted));
+            assert_eq!(pairs.counters().product, 1);
+        }
     }
 
     #[test]
@@ -565,9 +560,7 @@ mod tests {
         let lowest = degrees[0];
         let expected = degrees.iter().filter(|&&d| d == lowest).count();
 
-        let batch = pairs
-            .take_lowest_degree(&fixture.table, &SelectOptions::default())
-            .unwrap();
+        let batch = pairs.take_lowest_degree(&fixture.table).unwrap();
         assert_eq!(batch.len(), expected);
         assert!(batch.iter().all(|p| p.deg == lowest));
         for window in batch.windows(2) {
@@ -579,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn the_batch_cap_defers_the_rest_of_the_degree_class() {
+    fn requeued_pairs_keep_the_order_of_the_degree_class() {
         let mut fixture = Fixture::new(2);
         fixture.push(&[3, 0]);
         fixture.push(&[0, 3]);
@@ -591,35 +584,19 @@ mod tests {
         fixture.update(&mut pairs, &[0, 1, 2], 3);
         let total = pairs.len();
 
-        let options = SelectOptions {
-            max_batch_pairs: Some(1),
-        };
-        let full = {
-            let mut copy = PairSet::new();
-            copy.pairs = pairs.pairs().to_vec();
-            copy.take_lowest_degree(&fixture.table, &SelectOptions::default())
-                .unwrap()
-        };
-        let first = pairs.take_lowest_degree(&fixture.table, &options).unwrap();
-
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0], full[0]);
+        let full = pairs.take_lowest_degree(&fixture.table).unwrap();
+        assert!(full.len() > 1);
+        pairs.requeue(full[1..].to_vec()).unwrap();
         assert_eq!(pairs.len(), total - 1);
-        if full.len() > 1 {
-            let second = pairs.take_lowest_degree(&fixture.table, &options).unwrap();
-            assert_eq!(second[0], full[1]);
-        }
+        let second = pairs.take_lowest_degree(&fixture.table).unwrap();
+        assert_eq!(second, full[1..]);
     }
 
     #[test]
     fn an_empty_queue_yields_no_batch() {
         let mut pairs = PairSet::new();
         let table = MonomialTable::<Lanes8>::new(2);
-        assert!(
-            pairs
-                .take_lowest_degree(&table, &SelectOptions::default())
-                .is_none()
-        );
+        assert!(pairs.take_lowest_degree(&table).is_none());
     }
 
     #[test]

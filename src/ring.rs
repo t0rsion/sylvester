@@ -21,8 +21,7 @@ pub use parser::ExpressionError;
 pub use rational::{Established, ModularLift, RationalMeta, RationalOps};
 
 pub(crate) mod sealed {
-    /// The bound that keeps [`super::Domain`] and [`super::DomainOps`]
-    /// closed to the domains this crate defines.
+    /// The bound that keeps [`super::DomainOps`] closed to the two arithmetic types.
     pub trait Sealed {}
 }
 
@@ -30,7 +29,7 @@ pub(crate) mod sealed {
 ///
 /// The certificate contract caps `nvars` at 256, so a ring past that bound
 /// could never certify. `PolynomialRing::prime_field` shares the cap.
-const MAX_VARIABLES: usize = 256;
+pub(crate) const MAX_VARIABLES: usize = 256;
 
 /// The largest modulus a ring accepts.
 ///
@@ -46,11 +45,20 @@ const MAX_MODULUS: u64 = (1 << 31) - 1;
 /// and [`Rationals`]. A ring, a polynomial, an ideal, and a basis all
 /// carry the domain as a type parameter, so an operation one domain does
 /// not offer is a compile error rather than a runtime one.
-pub trait Domain: sealed::Sealed + Clone + fmt::Debug + Eq + Hash + Send + Sync + 'static {
+pub trait Domain:
+    crate::normal_form::PairCriterion + Clone + fmt::Debug + Eq + Hash + Send + Sync + 'static
+{
     /// One coefficient of the domain.
     type Coeff: Clone + fmt::Debug + Eq + Hash + Send + Sync;
     /// The arithmetic the shared polynomial code calls.
-    type Ops: DomainOps<Coeff = Self::Coeff> + Clone + fmt::Debug + Eq + Hash + Send + Sync;
+    type Ops: DomainOps<Coeff = Self::Coeff>
+        + crate::quotient::spectra::SpectralOps
+        + Clone
+        + fmt::Debug
+        + Eq
+        + Hash
+        + Send
+        + Sync;
     /// What a basis of this domain records about its own origin.
     ///
     /// It is `()` over [`PrimeField`], which records nothing, and
@@ -68,20 +76,17 @@ pub trait Domain: sealed::Sealed + Clone + fmt::Debug + Eq + Hash + Send + Sync 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrimeField;
 
-impl sealed::Sealed for PrimeField {}
-
 /// The domain of the rational numbers `Q`.
 ///
 /// A coefficient is exact: no modulus reduces it and no rounding touches
-/// it. There is no certified path over `Q`, so
-/// [`Ideal::groebner_basis_certified`] is a method of `Ideal<PrimeField>`
-/// alone.
+/// it. Over `Q`, certification is a separate inherent method of
+/// `Ideal<Rationals>`, [`Ideal::groebner_basis_certified`], which returns a
+/// `CertifiedRationalBasis` from the v3 verifier. The plain driver result
+/// stays a heuristic.
 ///
 /// [`Ideal::groebner_basis_certified`]: crate::Ideal::groebner_basis_certified
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rationals;
-
-impl sealed::Sealed for Rationals {}
 
 /// The coefficient arithmetic of one domain.
 ///
@@ -164,6 +169,9 @@ impl Coefficient {
             } => (numerator.clone(), denominator.clone()),
             Coefficient::Rational(value) => (value.numer().clone(), value.denom().clone()),
         };
+        if denominator.is_one() {
+            return Ok((numerator, denominator));
+        }
         if denominator.is_zero() {
             return Err(RingError::ZeroDenominator);
         }
@@ -326,9 +334,6 @@ impl PolynomialRing<Rationals> {
     /// names is the variable order. The name rules and the variable cap are
     /// the ones [`PolynomialRing::prime_field`] applies.
     ///
-    /// A rational ring cannot certify: [`Ideal::groebner_basis_certified`]
-    /// is a method of `Ideal<PrimeField>` alone.
-    ///
     /// ```
     /// use sylvester::PolynomialRing;
     ///
@@ -354,6 +359,16 @@ impl PolynomialRing<Rationals> {
 }
 
 impl<D: Domain> PolynomialRing<D> {
+    /// Storage for a fresh ring with these names, including the Arc counters.
+    pub(crate) fn allocation_bytes(variables: &[String]) -> usize {
+        let base = size_of::<RingInner<D>>() + 2 * size_of::<usize>();
+        variables.iter().fold(base, |bytes, name| {
+            bytes
+                .saturating_add(size_of::<String>())
+                .saturating_add(name.len())
+        })
+    }
+
     /// The variable names, largest variable first.
     pub fn variables(&self) -> &[String] {
         &self.inner.variables

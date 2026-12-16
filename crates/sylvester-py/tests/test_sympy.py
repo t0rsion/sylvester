@@ -32,9 +32,10 @@ def test_rational_poly_round_trips_with_exact_coefficients():
     assert to_sympy(converted).domain == sympy.QQ
 
 
-def test_prime_poly_round_trips_with_the_prime_field_domain():
+@pytest.mark.parametrize("modulus", [5, sympy.Integer(5)])
+def test_prime_poly_round_trips_with_the_prime_field_domain(modulus):
     x, y = sympy.symbols("x y")
-    source = sympy.Poly(-(x**2) - 2 * y + 1, x, y, modulus=5)
+    source = sympy.Poly(-(x**2) - 2 * y + 1, x, y, domain=sympy.GF(modulus))
 
     converted = from_sympy(source)
 

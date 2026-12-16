@@ -1798,10 +1798,19 @@ fn repeated_wide_terms() -> Cert {
 #[test]
 fn the_pool_copy_charge_covers_the_support_it_copies() {
     // The eight copies of f read 64 pool monomials of support 64, so the
-    // copies alone charge 4096 units. The rest of the check costs under
-    // 18000 units, so a cap of 19000 holds only when a copy charges the
-    // support it copies.
-    let bytes = repeated_wide_terms().bytes();
+    // copies alone charge 4096 units. The extra witness stops the check
+    // before output conversion so the cap tests the work of the check.
+    let valid = repeated_wide_terms();
+    let mut malformed = valid.clone();
+    malformed.pairs.push(Witness::Reduce(Vec::new()));
+    assert!(matches!(
+        reject(&malformed),
+        VerifyError::MalformedBinary {
+            reason: BinaryFault::SectionNotConsumed,
+            ..
+        }
+    ));
+    let bytes = malformed.bytes();
     let limits = Limits {
         max_work_units: 19_000,
         ..Limits::default()
@@ -1815,7 +1824,7 @@ fn the_pool_copy_charge_covers_the_support_it_copies() {
             limit: 19_000
         }
     );
-    let verified = accept(&bytes);
+    let verified = accept(&valid.bytes());
     assert_eq!(verified.input().len(), 8);
     assert_eq!(verified.basis().len(), 1);
 }
@@ -1870,6 +1879,31 @@ fn input_storage_counts_against_the_live_budget() {
 }
 
 #[test]
+fn the_live_cap_checks_input_storage_before_reading_terms() {
+    let mut cert = tiny();
+    cert.input[0][0].0 = 0;
+    let limit = term_bytes(2);
+    let limits = Limits {
+        max_live_bytes: limit,
+        ..Limits::default()
+    };
+    assert_eq!(
+        verify_with_limits(&cert.bytes(), &limits),
+        Err(VerifyError::CapExceeded {
+            cap: Cap::LiveBytes,
+            limit,
+        })
+    );
+    assert_eq!(
+        reject(&cert),
+        VerifyError::Polynomial {
+            at: Location::Input(0),
+            fault: PolyFault::CoefficientZero { term: 0 },
+        }
+    );
+}
+
+#[test]
 fn a_membership_trace_counts_its_steps_against_the_live_budget() {
     // The 200 stored step monomials are 64 variables wide. A cap of 100
     // terms trips on them before the replay runs, so a division trace
@@ -1887,6 +1921,34 @@ fn a_membership_trace_counts_its_steps_against_the_live_budget() {
         VerifyError::CapExceeded {
             cap: Cap::LiveBytes,
             limit
+        }
+    );
+}
+
+#[test]
+fn the_live_cap_checks_trace_storage_before_reading_steps() {
+    let mut cert = long_membership_trace();
+    let bound = cert.pool.len();
+    let index = bound as u64;
+    cert.membership[0][0].0 = index;
+    let limit = 100 * term_bytes(64);
+    let limits = Limits {
+        max_live_bytes: limit,
+        ..Limits::default()
+    };
+    assert_eq!(
+        verify_with_limits(&cert.bytes(), &limits),
+        Err(VerifyError::CapExceeded {
+            cap: Cap::LiveBytes,
+            limit,
+        })
+    );
+    assert_eq!(
+        reject(&cert),
+        VerifyError::IndexOutOfRange {
+            what: "pool index",
+            index,
+            bound,
         }
     );
 }

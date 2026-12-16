@@ -3,8 +3,12 @@
 //! A record stores the input as well as the basis. Loading a record never
 //! establishes ideal equality or verifies a certificate.
 
+mod equality;
 mod io;
-mod rational;
+mod lean;
+pub use lean::{LeanClaim, LeanError, LeanOptions};
+mod points;
+pub use points::{PointError, PrimePoints};
 mod verification;
 
 use std::fmt;
@@ -18,14 +22,16 @@ use crate::ring::{
     Domain, DomainOps, Established, PolynomialRing, PrimeField, Rationals, RingError,
 };
 
-use self::io::{BudgetReader, BudgetWriter, CHUNK};
+use self::io::{BudgetReader, BudgetWriter, CHUNK, Object};
 
 const SCHEMA: &str = "sylv-result-v1";
 const ORDER: &str = "grevlex-v1";
+/// The first seven bytes of a `sylv-gb-cert-v3` certificate: `SYLVQB`, format 3.
+const V3_MAGIC: &[u8] = b"SYLVQB\x03";
 
 /// The coefficient domain named by a saved record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EnvelopeDomain {
     /// A prime field with the stated modulus.
     PrimeField {
@@ -53,7 +59,8 @@ pub enum ClaimedProvenance {
     ContainsInput,
     /// The producer checked equality with the input ideal.
     EqualsInput,
-    /// The producer reports an accepted prime-field certificate.
+    /// The producer reports an accepted certificate: `sylv-gb-cert-v1` or
+    /// `sylv-gb-cert-v2` over a prime field, or `sylv-gb-cert-v3` over `Q`.
     Certified,
 }
 
@@ -64,17 +71,32 @@ pub enum ClaimedProvenance {
 /// The record is not a certificate. Its claims remain untrusted after
 /// loading, including when it holds certificate bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResultEnvelope {
+#[serde(try_from = "Object<RecordData>")]
+pub struct ResultEnvelope(RecordData);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename = "ResultEnvelope", deny_unknown_fields)]
+struct RecordData {
     schema: String,
     order: String,
     domain: EnvelopeDomain,
     variables: Vec<String>,
     input: Vec<String>,
     basis: Vec<String>,
+    #[serde(deserialize_with = "io::claim")]
     claimed_provenance: ClaimedProvenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     certificate: Option<Vec<u8>>,
+}
+
+impl TryFrom<Object<RecordData>> for ResultEnvelope {
+    type Error = EnvelopeError;
+
+    fn try_from(data: Object<RecordData>) -> Result<Self, Self::Error> {
+        let record = Self(data.0);
+        record.check_header()?;
+        Ok(record)
+    }
 }
 
 /// Why a computation record cannot be constructed, read, or written.
@@ -90,7 +112,7 @@ pub enum EnvelopeError {
     Expression(crate::ExpressionError),
     /// The attached certificate is invalid or exhausts its verifier caps.
     Verification(crate::verify::VerifyError),
-    /// The exact rational equality check rejected the claim or exhausted its budget.
+    /// The exact equality check rejected the claim or exhausted its budget.
     EqualityCheck(crate::EqualityCheckError),
     /// Accepted certificate data differs from the saved input or basis.
     CertificateMismatch,
@@ -159,49 +181,52 @@ impl ResultEnvelope {
         )
     }
 
-    /// Record a certified basis after matching the certificate to this input.
+    /// Record a certified prime-field basis for the matched input.
     ///
-    /// The certificate is verified again to bind its input to the saved
-    /// statement. An exhausted budget does not produce a record.
+    /// The certified value retains the input checked during certification.
+    /// Loading the record still requires verification of the saved bytes.
     pub fn from_certified(
         input: &Ideal<PrimeField>,
         certified: &crate::CertifiedGroebnerBasis,
         budget: Budget,
     ) -> Result<Self, EnvelopeError> {
-        let limits = ComputeLimits::of_budget(&budget);
-        let mut record = Self::build(
+        let limits = match_input(input, certified.input(), budget)?;
+        Self::build(
             input,
             certified.basis(),
             EnvelopeDomain::PrimeField {
                 modulus: input.ring().modulus(),
             },
-            ClaimedProvenance::Unverified,
+            ClaimedProvenance::Certified,
             Some(certified.certificate()),
             &limits,
-        )?;
-        let external = source_bytes_with_limits(input, certified.basis(), &limits)?
-            .saturating_add(certified.certificate().len());
-        check(
+        )
+    }
+
+    /// Record a certified rational basis for the matched input.
+    ///
+    /// The certified value retains the input checked during certification.
+    /// Loading the record still requires verification of the saved bytes.
+    pub fn from_certified_rational(
+        input: &Ideal<Rationals>,
+        certified: &crate::CertifiedRationalBasis,
+        budget: Budget,
+    ) -> Result<Self, EnvelopeError> {
+        let limits = match_input(input, certified.input(), budget)?;
+        Self::build(
+            input,
+            certified.basis(),
+            EnvelopeDomain::Rationals,
+            ClaimedProvenance::Certified,
+            Some(certified.certificate()),
             &limits,
-            external.saturating_add(record.heap_bytes_with_limits(&limits)?),
-        )?;
-        let caps = crate::verify::Limits {
-            deadline: limits.deadline,
-            cancellation: limits.cancel.clone(),
-            ..Default::default()
-        };
-        let mut verification_limits = limits.clone();
-        if let Some(cap) = limits.memory {
-            verification_limits.memory = Some(cap.saturating_sub(external));
-        }
-        record.verify_prime_with_limits(&caps, &verification_limits)?;
-        record.claimed_provenance = ClaimedProvenance::Certified;
-        Ok(record)
+        )
     }
 
     /// Record a rational computation with the producer's stopping claim.
     ///
-    /// Neither existing rational stopping rule establishes input equality.
+    /// For a `ContainsInput` lift, the supplied generators must reduce to
+    /// zero by the basis. Neither stopping rule establishes input equality.
     pub fn from_rational(
         input: &Ideal<Rationals>,
         basis: &GroebnerBasis<Rationals>,
@@ -228,7 +253,7 @@ impl ResultEnvelope {
     /// The saved equality statement becomes an untrusted claim on loading.
     /// There is no independent rational certificate in this record.
     pub fn from_checked_rational(
-        checked: &crate::RationalEqualityCheck,
+        checked: &crate::EqualityCheck<Rationals>,
         budget: Budget,
     ) -> Result<Self, EnvelopeError> {
         let limits = ComputeLimits::of_budget(&budget);
@@ -251,7 +276,18 @@ impl ResultEnvelope {
         limits: &ComputeLimits,
     ) -> Result<Self, EnvelopeError> {
         let held = build_preflight(input, basis, certificate, limits)?;
-        let result = Self {
+        if claimed_provenance == ClaimedProvenance::ContainsInput {
+            // A lift records the stopping rule, but stores no input generators.
+            let local = equality::residual_limits(limits, held)?;
+            crate::equality::check_reverse_inclusion(
+                input.generators(),
+                basis,
+                &local,
+                crate::equality::Retain::Forward,
+            )
+            .map_err(EnvelopeError::EqualityCheck)?;
+        }
+        let result = Self(RecordData {
             schema: SCHEMA.into(),
             order: ORDER.into(),
             domain,
@@ -260,7 +296,7 @@ impl ResultEnvelope {
             basis: render(basis, limits, held)?,
             claimed_provenance,
             certificate: certificate.map(<[u8]>::to_vec),
-        };
+        });
         check(
             limits,
             held.saturating_add(result.heap_bytes_with_limits(limits)?),
@@ -275,16 +311,11 @@ impl ResultEnvelope {
     pub fn from_json(bytes: &[u8], budget: Budget) -> Result<Self, EnvelopeError> {
         let limits = ComputeLimits::of_budget(&budget);
         let read_buffer = bytes.len().clamp(1, CHUNK);
-        let estimate = bytes
-            .len()
-            .saturating_mul(32)
-            .saturating_add(size_of::<Self>())
-            .saturating_add(read_buffer);
-        check(&limits, estimate)?;
+        let estimate = io::read_estimate(bytes, read_buffer, &limits)?;
         let mut reader = BufReader::with_capacity(read_buffer, BudgetReader::new(bytes, &limits));
-        let decoded: Result<Self, _> = serde_json::from_reader(&mut reader);
-        let record = match decoded {
-            Ok(record) => record,
+        let decoded: Result<Object<RecordData>, _> = serde_json::from_reader(&mut reader);
+        let data = match decoded {
+            Ok(data) => data,
             Err(error) => {
                 if let Some(stop) = reader.get_mut().take_stop() {
                     return Err(stop);
@@ -293,95 +324,92 @@ impl ResultEnvelope {
                 return Err(EnvelopeError::Format(error.to_string()));
             }
         };
+        drop(reader);
         check(&limits, estimate)?;
-        if let Err(error) = record.check_header() {
-            check(&limits, estimate)?;
-            return Err(error);
-        }
-        check(
-            &limits,
-            estimate.saturating_add(record.heap_bytes_with_limits(&limits)?),
-        )?;
-        Ok(record)
+        let record = Self::try_from(data);
+        check(&limits, estimate)?;
+        record
     }
 
     /// Write a JSON record under the supplied budget.
     pub fn to_json(&self, budget: Budget) -> Result<Vec<u8>, EnvelopeError> {
         let limits = ComputeLimits::of_budget(&budget);
         let record_bytes = self.heap_bytes_with_limits(&limits)?;
-        let estimate = record_bytes.saturating_mul(8).saturating_add(1024);
-        check(&limits, estimate)?;
-        let mut writer = BudgetWriter::new(&limits, estimate);
+        let mut writer = BudgetWriter::new(&limits, record_bytes);
         let encoded = serde_json::to_writer_pretty(&mut writer, self);
         if let Some(stop) = writer.take_stop() {
             return Err(stop);
         }
-        if let Err(error) = encoded {
-            check(&limits, estimate.saturating_add(writer.capacity()))?;
-            return Err(EnvelopeError::Format(error.to_string()));
-        }
-        check(&limits, estimate.saturating_add(writer.capacity()))?;
+        check(&limits, record_bytes.saturating_add(writer.capacity()))?;
+        encoded.map_err(|error| EnvelopeError::Format(error.to_string()))?;
         Ok(writer.into_inner())
     }
 
     /// The coefficient domain named by the record.
     pub fn domain(&self) -> &EnvelopeDomain {
-        &self.domain
+        &self.0.domain
     }
 
     /// The variable names in ring order.
     pub fn variables(&self) -> &[String] {
-        &self.variables
+        &self.0.variables
     }
 
     /// The original input expressions claimed by the record.
     pub fn input(&self) -> &[String] {
-        &self.input
+        &self.0.input
     }
 
     /// The basis expressions claimed by the record.
     pub fn basis(&self) -> &[String] {
-        &self.basis
+        &self.0.basis
     }
 
     /// The producer's untrusted claim.
     pub fn claimed_provenance(&self) -> ClaimedProvenance {
-        self.claimed_provenance
+        self.0.claimed_provenance
     }
 
     /// Unverified certificate bytes, if present.
     pub fn certificate(&self) -> Option<&[u8]> {
-        self.certificate.as_deref()
+        self.0.certificate.as_deref()
     }
 
     fn check_header(&self) -> Result<(), EnvelopeError> {
-        if self.schema != SCHEMA || self.order != ORDER {
+        if self.0.schema != SCHEMA || self.0.order != ORDER {
             return Err(EnvelopeError::Format(
                 "unsupported schema or monomial order".into(),
             ));
         }
         self.check_claim_shape()?;
-        match self.domain {
+        match self.0.domain {
             EnvelopeDomain::PrimeField { modulus } => {
-                PolynomialRing::prime_field(modulus, &self.variables)
+                PolynomialRing::prime_field(modulus, &self.0.variables)
                     .map_err(EnvelopeError::Ring)?;
             }
             EnvelopeDomain::Rationals => {
-                PolynomialRing::rationals(&self.variables).map_err(EnvelopeError::Ring)?;
-                if self.certificate.is_some() {
-                    return Err(EnvelopeError::Format(
-                        "rational records have no certificate contract".into(),
-                    ));
-                }
+                PolynomialRing::rationals(&self.0.variables).map_err(EnvelopeError::Ring)?;
+                self.check_rational_certificate_shape()?;
             }
         }
         Ok(())
     }
 
+    /// A rational record holds no certificate or a `sylv-gb-cert-v3` one.
+    ///
+    /// The check reads the magic only. No verifier runs.
+    fn check_rational_certificate_shape(&self) -> Result<(), EnvelopeError> {
+        match &self.0.certificate {
+            Some(bytes) if !bytes.starts_with(V3_MAGIC) => Err(EnvelopeError::Format(
+                "a rational record holds a sylv-gb-cert-v3 certificate or none".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn check_claim_shape(&self) -> Result<(), EnvelopeError> {
-        match (&self.domain, self.claimed_provenance) {
-            (EnvelopeDomain::Rationals, ClaimedProvenance::Certified)
-            | (
+        match (&self.0.domain, self.0.claimed_provenance) {
+            (
                 EnvelopeDomain::PrimeField { .. },
                 ClaimedProvenance::Unchanged
                 | ClaimedProvenance::ContainsInput
@@ -389,11 +417,18 @@ impl ResultEnvelope {
             ) => Err(EnvelopeError::Format(
                 "the provenance claim does not apply to this domain".into(),
             )),
-            (_, ClaimedProvenance::Certified) if self.certificate.is_none() => Err(
+            (_, ClaimedProvenance::Certified) if self.0.certificate.is_none() => Err(
                 EnvelopeError::Format("a certified claim needs certificate bytes".into()),
             ),
             _ => Ok(()),
         }
+    }
+
+    /// Heap storage of the record, including spare capacity and certificate bytes.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.heap_bytes_with_limits(&ComputeLimits::of_budget(&Budget::new()))
+            .expect("an unlimited budget cannot stop")
+            .saturating_sub(size_of::<Self>())
     }
 
     pub(super) fn heap_bytes_with_limits(
@@ -401,22 +436,22 @@ impl ResultEnvelope {
         limits: &ComputeLimits,
     ) -> Result<usize, EnvelopeError> {
         check(limits, 0)?;
+        let data = &self.0;
         let mut bytes = size_of::<Self>()
             .saturating_add(
-                self.variables
+                data.variables
                     .capacity()
                     .saturating_mul(size_of::<String>()),
             )
-            .saturating_add(self.input.capacity().saturating_mul(size_of::<String>()))
-            .saturating_add(self.basis.capacity().saturating_mul(size_of::<String>()))
-            .saturating_add(self.certificate.as_ref().map_or(0, Vec::capacity));
-        for (index, text) in self
+            .saturating_add(data.input.capacity().saturating_mul(size_of::<String>()))
+            .saturating_add(data.basis.capacity().saturating_mul(size_of::<String>()))
+            .saturating_add(data.certificate.as_ref().map_or(0, Vec::capacity));
+        for (index, text) in data
             .variables
             .iter()
-            .chain(&self.input)
-            .chain(&self.basis)
-            .chain(std::iter::once(&self.schema))
-            .chain(std::iter::once(&self.order))
+            .chain(&data.input)
+            .chain(&data.basis)
+            .chain([&data.schema, &data.order])
             .enumerate()
         {
             if index.is_multiple_of(crate::compute::TICK) {
@@ -448,6 +483,54 @@ fn record_metadata_bytes_with_limits<D: Domain>(
     }
     check(limits, bytes)?;
     Ok(bytes)
+}
+
+/// A fresh certification binds an ordered list, including duplicates and
+/// zeros. Only a separately constructed list needs comparison and a second
+/// storage charge.
+fn match_input<D: Domain>(
+    input: &Ideal<D>,
+    accepted: &Ideal<D>,
+    budget: Budget,
+) -> Result<ComputeLimits, EnvelopeError> {
+    let limits = ComputeLimits::of_budget(&budget);
+    check(&limits, 0)?;
+    if input.ring() != accepted.ring() {
+        return Err(EnvelopeError::RingMismatch);
+    }
+    let (actual, expected) = (input.generators(), accepted.generators());
+    if std::ptr::eq(actual, expected) {
+        return Ok(limits);
+    }
+    if actual.len() != expected.len() {
+        return Err(EnvelopeError::CertificateMismatch);
+    }
+    let held = match_generators(actual, expected, &limits)?;
+    equality::residual_limits(&limits, held)
+}
+
+fn match_generators<D: Domain>(
+    actual: &[crate::Polynomial<D>],
+    expected: &[crate::Polynomial<D>],
+    limits: &ComputeLimits,
+) -> Result<usize, EnvelopeError> {
+    let mut held = std::mem::size_of_val(expected);
+    for (actual, expected) in actual.iter().zip(expected) {
+        held = held.saturating_add(retained_bytes_with_limits(expected, limits)?);
+        check(limits, held)?;
+        if actual.terms.len() != expected.terms.len() {
+            return Err(EnvelopeError::CertificateMismatch);
+        }
+        for (i, (a, b)) in actual.terms.iter().zip(&expected.terms).enumerate() {
+            if i.is_multiple_of(crate::compute::TICK) {
+                check(limits, held)?;
+            }
+            if a != b {
+                return Err(EnvelopeError::CertificateMismatch);
+            }
+        }
+    }
+    Ok(held)
 }
 
 fn build_preflight<D: Domain>(
@@ -587,12 +670,16 @@ pub(super) fn retained_bytes_with_limits<D: Domain>(
     Ok(bytes)
 }
 
+fn stopped(stop: crate::compute::RunError) -> EnvelopeError {
+    match stop.reported() {
+        ComputeError::MemoryLimitExceeded => EnvelopeError::MemoryLimitExceeded,
+        _ => EnvelopeError::Timeout,
+    }
+}
+
 fn check(limits: &ComputeLimits, bytes: usize) -> Result<(), EnvelopeError> {
     if let Some(stop) = limits.stop() {
-        return Err(match stop.reported() {
-            ComputeError::MemoryLimitExceeded => EnvelopeError::MemoryLimitExceeded,
-            _ => EnvelopeError::Timeout,
-        });
+        return Err(stopped(stop));
     }
     if limits.memory.is_some_and(|cap| bytes > cap) {
         return Err(EnvelopeError::MemoryLimitExceeded);

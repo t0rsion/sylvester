@@ -274,7 +274,7 @@ pub(crate) fn sub(
     budget: &mut Budget,
     live: usize,
 ) -> Result<Poly, VerifyError> {
-    let held = a.terms.len();
+    let held = a.terms.capacity();
     let negated = scale(b, modulus - 1, modulus, budget, live + held)?;
     add(a, negated, modulus, budget, live)
 }
@@ -293,7 +293,7 @@ pub(crate) fn scale(
     if factor == 0 {
         return Ok(Poly::zero());
     }
-    budget.check_live(&[live, a.terms.len()])?;
+    budget.check_live(&[live, a.terms.capacity()])?;
     for term in &mut a.terms {
         budget.step()?;
         term.coeff = mul_mod(term.coeff, factor, modulus);
@@ -395,7 +395,7 @@ fn product(
         _ => {
             let half = right.len() / 2;
             let low = product(left, &right[..half], modulus, budget, live)?;
-            let high = product(left, &right[half..], modulus, budget, live + low.len())?;
+            let high = product(left, &right[half..], modulus, budget, live + low.capacity())?;
             merge(low, high, modulus, budget, live)
         }
     }
@@ -414,7 +414,12 @@ fn merge(
     budget: &mut Budget,
     live: usize,
 ) -> Result<Vec<Term>, VerifyError> {
-    budget.check_live(&[live, low.len(), high.len(), low.len() + high.len()])?;
+    budget.check_live(&[
+        live,
+        low.capacity(),
+        high.capacity(),
+        low.len() + high.len(),
+    ])?;
     let mut out = Vec::with_capacity(low.len() + high.len());
     let (mut i, mut j) = (0usize, 0usize);
     while i < low.len() && j < high.len() {
@@ -670,6 +675,26 @@ mod tests {
         let product = mul(&a, &b, p, &mut budget(), 0).expect("the budget holds");
         assert_eq!(product, poly(&[(1, &[2, 0]), (32002, &[0, 2])]));
         assert!(product.terms.capacity() < 4);
+    }
+
+    #[test]
+    fn a_partly_collapsed_product_keeps_its_capacity_in_the_next_operation() {
+        // The four raw products leave three terms, so `mul` keeps capacity
+        // four. The following sum needs four output terms and one input
+        // term. A budget for eight terms must reject the nine live terms.
+        let p = 7;
+        let a = poly(&[(1, &[1, 0]), (1, &[0, 0])]);
+        let product = mul(&a, &a, p, &mut budget_for(8), 0).expect("the budget holds");
+        assert_eq!(product.terms.len(), 3);
+        assert_eq!(product.terms.capacity(), 4);
+        let extra = poly(&[(1, &[0, 1])]);
+        assert_eq!(
+            add(product, extra, p, &mut budget_for(8), 0),
+            Err(VerifyError::CapExceeded {
+                cap: Cap::IntermediateBytes,
+                limit: 8 * term_bytes(2)
+            })
+        );
     }
 
     #[test]

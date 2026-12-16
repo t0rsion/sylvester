@@ -13,8 +13,8 @@ use crate::certificate::{CertifyError, TraceFault};
 use crate::compute::f4::trace::{BatchRows, Insertion, Returned, RowId, Trace};
 use crate::compute::{ComputeError, ComputeLimits};
 use crate::poly::{Exps, Monomial, Polynomial};
+use crate::ring::PolynomialRing;
 use crate::ring::field::{Felt, mul_residue};
-use crate::ring::{PolynomialRing, PrimeOps};
 
 use super::WriterBudget;
 
@@ -73,56 +73,17 @@ pub(super) struct Recording {
     pub(super) basis: Vec<u32>,
 }
 
-/// The normalization of the input list (contract section 9.1).
-///
-/// The engine drops the zero generators, makes each survivor monic, drops
-/// a survivor equal to an earlier one, and sorts the rest by leading
-/// monomial. The writer repeats that work, because the trace must show the
-/// basis over the caller's list and not over the normalized one.
-struct Normalization {
-    /// The scalar that makes each generator monic, or `None` when the
-    /// generator is zero or already monic.
-    scales: Vec<Option<u64>>,
-    /// The input index of each survivor, in insertion order, so survivor
-    /// `j` holds global basis index `j`.
-    survivors: Vec<u32>,
-}
-
-impl Normalization {
-    fn of(input: &[Polynomial], ops: &PrimeOps) -> Self {
-        let mut scales = vec![None; input.len()];
-        let mut kept: Vec<(u32, Polynomial)> = Vec::new();
-        for (index, poly) in input.iter().enumerate() {
-            let Some(lc) = poly.lc() else { continue };
-            let monic = poly.make_monic(ops);
-            if kept.iter().any(|(_, seen)| *seen == monic) {
-                continue;
-            }
-            if *lc != Felt::one() {
-                scales[index] = Some(lc.inv(ops.modulus()).value());
-            }
-            kept.push((index as u32, monic));
-        }
-        kept.sort_by(|a, b| a.1.lm().cmp(&b.1.lm()).then(a.0.cmp(&b.0)));
-        Normalization {
-            scales,
-            survivors: kept.into_iter().map(|(index, _)| index).collect(),
-        }
-    }
-}
-
 /// The recorder of one F4 run.
 ///
 /// Build it before the run, hand it to the engine, and call
 /// [`Recorder::finish`] after the run.
-pub(crate) struct Recorder {
+pub(crate) struct Recorder<'a> {
     modulus: u64,
     nvars: usize,
-    normalization: Normalization,
-    inputs: usize,
+    input: &'a [Polynomial],
     nodes: Vec<Node>,
     /// The node of the monic form of each generator.
-    monic: Vec<u32>,
+    monic: Vec<Option<u32>>,
     /// The node of each global basis index.
     basis: Vec<Option<u32>>,
     /// The node of each pivot slot of the current batch.
@@ -138,8 +99,6 @@ pub(crate) struct Recorder {
     returned: Vec<u32>,
     fault: Option<CertifyError>,
     budget: WriterBudget,
-    /// The bytes the nodes of the current attempt hold.
-    charged: usize,
 }
 
 /// The bytes one recorded node costs the budget.
@@ -150,19 +109,22 @@ const NODE_BYTES: usize = size_of::<Node>();
 /// The bytes one `Comb` step costs the budget.
 const STEP_BYTES: usize = size_of::<(u32, u64)>();
 
-impl Recorder {
+impl<'a> Recorder<'a> {
     /// A recorder for one run over `input`.
     ///
     /// `limits` is what the run holds to. The deadline, the memory limit,
     /// and the cancellation flag cover the nodes the recorder keeps, as
     /// they cover the engine.
-    pub(crate) fn new(ring: &PolynomialRing, input: &[Polynomial], limits: &ComputeLimits) -> Self {
+    pub(crate) fn new(
+        ring: &PolynomialRing,
+        input: &'a [Polynomial],
+        limits: &ComputeLimits,
+    ) -> Self {
         let modulus = ring.modulus();
         let mut recorder = Recorder {
             modulus,
             nvars: ring.nvars(),
-            normalization: Normalization::of(input, ring.ops()),
-            inputs: input.len(),
+            input,
             nodes: Vec::new(),
             monic: Vec::new(),
             basis: Vec::new(),
@@ -174,7 +136,6 @@ impl Recorder {
             returned: Vec::new(),
             fault: None,
             budget: WriterBudget::new(limits, ring.nvars()),
-            charged: 0,
         };
         recorder.seed();
         recorder
@@ -195,41 +156,24 @@ impl Recorder {
         Ok((recording, self.budget))
     }
 
-    /// Write the input nodes and the normalization nodes (contract section
-    /// 9.2, steps 1 and 2).
     fn seed(&mut self) {
-        for index in 0..self.inputs {
+        if let Err(error) = self.budget.hold_polys(self.input) {
+            self.stop(error);
+            return;
+        }
+        for index in 0..self.input.len() {
+            if self.stopped() {
+                return;
+            }
             self.push(Node::Input {
                 index: index as u32,
             });
         }
-        self.monic = (0..self.inputs as u32).collect();
-        for index in 0..self.inputs {
-            let Some(scalar) = self.normalization.scales[index] else {
-                continue;
-            };
-            let node = self.push(Node::Scale {
-                src: index as u32,
-                scalar,
-            });
-            self.monic[index] = node;
-        }
-        self.basis = self
-            .normalization
-            .survivors
-            .iter()
-            .map(|&input| Some(self.monic[input as usize]))
-            .collect();
     }
 
-    /// Drop every node and every map, and record from the start.
-    ///
-    /// The attempt's nodes go with it, so the budget takes their bytes
-    /// back. Without that the next attempt starts against a budget the
-    /// dropped attempt still holds.
+    /// Drop every node and map, then record from the start.
     fn reset(&mut self) {
-        self.budget.release_bytes(self.charged);
-        self.charged = 0;
+        self.budget.release_bytes(self.budget.held());
         self.nodes.clear();
         self.monic.clear();
         self.basis.clear();
@@ -252,7 +196,6 @@ impl Recorder {
         if let Err(error) = self.budget.hold_bytes(bytes) {
             self.stop(error);
         }
-        self.charged += bytes;
         let index = self.nodes.len() as u32;
         self.nodes.push(node);
         index
@@ -329,7 +272,7 @@ impl Recorder {
     }
 }
 
-impl Trace for Recorder {
+impl Trace for Recorder<'_> {
     const RECORDS: bool = true;
 
     fn held_bytes(&self) -> usize {
@@ -341,6 +284,34 @@ impl Trace for Recorder {
             return;
         }
         self.reset();
+    }
+
+    fn seeded(&mut self, sources: &[u32]) {
+        if self.stopped() {
+            return;
+        }
+        // Emit scales in input order, then bind them in insertion order
+        // (contract sections 9.1 and 9.2).
+        self.monic.resize(self.input.len(), None);
+        for &index in sources {
+            self.monic[index as usize] = Some(index);
+        }
+        for (index, poly) in self.input.iter().enumerate() {
+            let Some(src) = self.monic[index] else {
+                continue;
+            };
+            let lc = poly.lc().expect("a seed generator is nonzero");
+            if *lc != Felt::one() {
+                let scalar = lc.inv(self.modulus).value();
+                let node = self.push(Node::Scale { src, scalar });
+                self.monic[index] = Some(node);
+            }
+            if self.stopped() {
+                return;
+            }
+        }
+        self.basis
+            .extend(sources.iter().map(|&index| self.monic[index as usize]));
     }
 
     fn rows(&mut self, rows: &BatchRows<'_>) {
@@ -408,7 +379,7 @@ impl Trace for Recorder {
         for entry in entries {
             let node = match *entry {
                 Returned::Pivot(slot) => Recorder::bound(&self.pivots, slot),
-                Returned::Input(index) => self.monic.get(index as usize).copied(),
+                Returned::Input(index) => Self::bound(&self.monic, index),
             };
             let Some(node) = node else {
                 self.stop(TraceFault::UnboundBasis.into());

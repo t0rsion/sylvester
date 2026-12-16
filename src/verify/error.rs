@@ -101,6 +101,8 @@ pub enum Location {
     Input(usize),
     /// A basis element, by index.
     Basis(usize),
+    /// An auxiliary basis element of a v3 affine certificate, by index.
+    Auxiliary(usize),
     /// An origin cofactor.
     Origin {
         /// The index of the basis element.
@@ -131,6 +133,7 @@ impl fmt::Display for Location {
         match self {
             Location::Input(index) => write!(f, "input polynomial {index}"),
             Location::Basis(index) => write!(f, "basis polynomial {index}"),
+            Location::Auxiliary(index) => write!(f, "auxiliary polynomial {index}"),
             Location::Origin { basis, input } => {
                 write!(f, "origin cofactor of basis {basis} for input {input}")
             }
@@ -220,6 +223,10 @@ pub enum BasisFault {
         /// The leading coefficient.
         lc: u64,
     },
+    /// The leading coefficient is not 1. The rational verifier reports this
+    /// instead of [`BasisFault::NotMonic`], because a rational coefficient
+    /// does not fit a `u64`.
+    LeadNotOne,
     /// The leading monomial is not below the leading monomial before it.
     NotDescending,
     /// A non-leading term is divisible by the leading monomial of another
@@ -245,6 +252,7 @@ impl fmt::Display for BasisFault {
             BasisFault::NotMonic { lc } => {
                 write!(f, "the leading coefficient is {lc}, not 1")
             }
+            BasisFault::LeadNotOne => write!(f, "the leading coefficient is not 1"),
             BasisFault::NotDescending => {
                 write!(f, "the leading monomial is not below the one before it")
             }
@@ -278,12 +286,23 @@ pub enum BinaryFault {
     SectionLengths,
     /// A section leaves bytes unread inside its own range.
     SectionNotConsumed,
+    /// The auxiliary section of a homogeneous v3 certificate is not empty.
+    AuxiliaryLength,
     /// The canonical form has no trailing zero byte.
     NonMinimalVarint,
     /// A varint is longer than ten bytes.
     VarintTooLong,
     /// A varint does not fit 64 bits.
     VarintOverflow,
+    /// The first eight bytes are not the v3 magic.
+    RationalMagic,
+    /// The v3 magic names another format number or another revision.
+    RationalVersion {
+        /// The format number in the magic.
+        format: u8,
+        /// The revision in the magic.
+        revision: u8,
+    },
     /// A sum or a product of decoded integers does not fit 64 bits.
     Overflow {
         /// The name of the value.
@@ -299,9 +318,20 @@ impl fmt::Display for BinaryFault {
                 f,
                 "the magic names format {format} revision {revision}, this verifier reads format 2 revision 0"
             ),
+            BinaryFault::RationalMagic => write!(f, "the bytes do not carry the v3 magic"),
+            BinaryFault::RationalVersion { format, revision } => write!(
+                f,
+                "the magic names format {format} revision {revision}, this verifier reads format 3 revision 0"
+            ),
             BinaryFault::Truncated => write!(f, "the bytes end inside an item"),
             BinaryFault::SectionLengths => {
                 write!(f, "the section lengths do not add up to the byte count")
+            }
+            BinaryFault::AuxiliaryLength => {
+                write!(
+                    f,
+                    "the auxiliary section of a homogeneous certificate is not empty"
+                )
             }
             BinaryFault::SectionNotConsumed => {
                 write!(f, "the section leaves bytes unread")
@@ -531,6 +561,115 @@ impl fmt::Display for WitnessFault {
     }
 }
 
+/// The part of a rational coefficient a fault names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoefficientPart {
+    /// The numerator magnitude.
+    Numerator,
+    /// The denominator magnitude.
+    Denominator,
+}
+
+impl fmt::Display for CoefficientPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CoefficientPart::Numerator => write!(f, "numerator"),
+            CoefficientPart::Denominator => write!(f, "denominator"),
+        }
+    }
+}
+
+/// A rational coefficient that the v3 encoding rules reject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoefficientFault {
+    /// The sign is not 0 or 1.
+    Sign {
+        /// The sign the decoder read.
+        found: u64,
+    },
+    /// A magnitude length is zero.
+    LengthZero {
+        /// The magnitude.
+        part: CoefficientPart,
+    },
+    /// The last byte of a magnitude is zero, so the encoding is not minimal.
+    HighZeroByte {
+        /// The magnitude.
+        part: CoefficientPart,
+    },
+    /// A magnitude is zero. A coefficient is nonzero, and a denominator is
+    /// at least 1.
+    Zero {
+        /// The magnitude.
+        part: CoefficientPart,
+    },
+    /// The numerator and the denominator share a factor.
+    NotLowestTerms,
+}
+
+impl fmt::Display for CoefficientFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CoefficientFault::Sign { found } => {
+                write!(f, "the sign is {found}, the encoding allows 0 or 1")
+            }
+            CoefficientFault::LengthZero { part } => write!(f, "the {part} length is zero"),
+            CoefficientFault::HighZeroByte { part } => {
+                write!(f, "the {part} ends in a zero byte")
+            }
+            CoefficientFault::Zero { part } => write!(f, "the {part} is zero"),
+            CoefficientFault::NotLowestTerms => {
+                write!(f, "the numerator and denominator share a factor")
+            }
+        }
+    }
+}
+
+/// A prime section that does not match the certificate that carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingFault {
+    /// The prime section has another variable count than the header.
+    Nvars {
+        /// The variable count of the prime section.
+        prime: usize,
+        /// The variable count of the header.
+        header: usize,
+    },
+    /// The prime section holds another number of input polynomials than the
+    /// input section.
+    InputCount {
+        /// The number of input polynomials in the prime section.
+        prime: usize,
+        /// The number of input polynomials in the input section.
+        input: usize,
+    },
+    /// The image of an input polynomial modulo the prime differs from the
+    /// input polynomial of the prime section.
+    InputImage {
+        /// The index of the input polynomial.
+        index: usize,
+    },
+}
+
+impl fmt::Display for BindingFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BindingFault::Nvars { prime, header } => write!(
+                f,
+                "the prime section has {prime} variables, the header declares {header}"
+            ),
+            BindingFault::InputCount { prime, input } => write!(
+                f,
+                "the prime section has {prime} input polynomials, the input section has {input}"
+            ),
+            BindingFault::InputImage { index } => write!(
+                f,
+                "the image of input polynomial {index} differs from the prime section"
+            ),
+        }
+    }
+}
+
 /// A resource cap the verifier enforces before it allocates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {
@@ -545,16 +684,16 @@ pub enum Cap {
     /// Entries in the `origin`, `membership`, and `spairs` arrays together.
     /// One entry holds one list of cofactors.
     Entries,
-    /// Bytes of verifier arithmetic held at once. One prospective term
-    /// costs `size_of::<Term>() + nvars * size_of::<Exp>()`.
+    /// Bytes of verifier arithmetic held at once, in v2 and v3. One
+    /// prospective term costs `size_of::<Term>() + nvars * size_of::<Exp>()`.
     IntermediateBytes,
-    /// Estimated bytes of live v2 trace and basis values.
+    /// Estimated bytes of live v2 trace, v2 basis, and v3 values.
     LiveBytes,
-    /// Monomials in the v2 pool.
+    /// Monomials in the v2 or v3 pool.
     PoolMonomials,
-    /// Variable/exponent entries in the v2 pool.
+    /// Variable/exponent entries in the v2 or v3 pool.
     PoolEntries,
-    /// Polynomials in the v2 input section.
+    /// Polynomials in the v2 or v3 input section.
     InputPolynomials,
     /// Nodes in the v2 trace.
     Nodes,
@@ -562,16 +701,18 @@ pub enum Cap {
     CombSteps,
     /// Combination steps in the v2 trace.
     TraceSteps,
-    /// Elements in the v2 basis.
+    /// Elements in the v2 or v3 basis.
     BasisElements,
-    /// Pairs of v2 basis elements.
+    /// Pairs of v2 or v3 basis elements.
     Pairs,
-    /// Steps in one v2 division trace.
+    /// Steps in one v2 division trace, or in one v3 division.
     DivisionSteps,
-    /// Division steps across the v2 certificate.
+    /// Division steps across the v2 or v3 certificate.
     TotalDivisionSteps,
-    /// Work units charged by the v2 verifier.
+    /// Work units charged by the v2 or v3 verifier.
     WorkUnits,
+    /// Bytes in one numerator or denominator of the v3 verifier.
+    CoefficientBytes,
 }
 
 impl fmt::Display for Cap {
@@ -583,7 +724,7 @@ impl fmt::Display for Cap {
             Cap::TotalTerms => write!(f, "total terms"),
             Cap::Entries => write!(f, "array entries"),
             Cap::IntermediateBytes => write!(f, "bytes of verifier arithmetic"),
-            Cap::LiveBytes => write!(f, "bytes of live trace and basis values"),
+            Cap::LiveBytes => write!(f, "bytes of live verifier values"),
             Cap::PoolMonomials => write!(f, "monomials in the pool"),
             Cap::PoolEntries => write!(f, "entries in the monomial pool"),
             Cap::InputPolynomials => write!(f, "input polynomials"),
@@ -592,9 +733,10 @@ impl fmt::Display for Cap {
             Cap::TraceSteps => write!(f, "combination steps in the trace"),
             Cap::BasisElements => write!(f, "basis elements"),
             Cap::Pairs => write!(f, "basis pairs"),
-            Cap::DivisionSteps => write!(f, "steps in one division trace"),
+            Cap::DivisionSteps => write!(f, "steps in one division"),
             Cap::TotalDivisionSteps => write!(f, "division steps in the certificate"),
             Cap::WorkUnits => write!(f, "verifier work units"),
+            Cap::CoefficientBytes => write!(f, "bytes in one coefficient part"),
         }
     }
 }
@@ -775,6 +917,117 @@ pub enum VerifyError {
         /// The number of entries the contract requires.
         expected: usize,
     },
+    /// The v3 header names a kind other than 0 (homogeneous) or 1 (affine).
+    Kind {
+        /// The kind in the certificate.
+        found: u64,
+    },
+    /// An auxiliary basis element of an affine v3 certificate is not a
+    /// reduced basis element.
+    Auxiliary {
+        /// The index of the auxiliary element.
+        index: usize,
+        /// The rule the element breaks.
+        fault: BasisFault,
+    },
+    /// A term of an input or basis polynomial of an affine v3 certificate
+    /// has a nonzero exponent of the homogenizing variable.
+    HomogenizingExponent {
+        /// The place the polynomial holds.
+        at: Location,
+    },
+    /// The total degree of an input polynomial of an affine v3 certificate
+    /// does not fit one exponent of the homogenizing variable.
+    DegreeTooLarge {
+        /// The index of the input polynomial.
+        input: usize,
+    },
+    /// A basis element has a nonzero remainder by the dehomogenized
+    /// auxiliary basis.
+    BasisMembership {
+        /// The index of the basis element.
+        basis: usize,
+    },
+    /// The leading monomial of a dehomogenized auxiliary element is not a
+    /// multiple of a leading monomial of the basis.
+    Coverage {
+        /// The index of the auxiliary element.
+        auxiliary: usize,
+    },
+    /// A rational coefficient encoding is not canonical.
+    Coefficient {
+        /// The place the polynomial holds.
+        at: Location,
+        /// The index of the term.
+        term: usize,
+        /// The encoding rule the coefficient breaks.
+        fault: CoefficientFault,
+    },
+    /// A polynomial holds monomials of more than one degree.
+    NotHomogeneous {
+        /// The place the polynomial holds.
+        at: Location,
+    },
+    /// A header string is not the one the contract fixes.
+    Contract {
+        /// The name of the field.
+        what: &'static str,
+        /// The string in the certificate.
+        found: String,
+        /// The string the contract fixes.
+        expected: &'static str,
+    },
+    /// The prime section is not a certificate of an allowed format, or the
+    /// prime-field verifier rejected it.
+    PrimeSection {
+        /// The rejection of the prime-field verifier.
+        error: Box<VerifyError>,
+    },
+    /// The prime section does not match the input section or the header.
+    Binding {
+        /// The rule the prime section breaks.
+        fault: BindingFault,
+    },
+    /// No leading monomial of the prime-field basis divides the leading
+    /// monomial of a basis element. The check is inconclusive for this
+    /// prime and says nothing about the basis.
+    Divisibility {
+        /// The index of the basis element.
+        basis: usize,
+    },
+    /// No leading monomial of the prime-field basis divides the leading
+    /// monomial of an auxiliary basis element of an affine v3 certificate.
+    /// The check is inconclusive for this prime.
+    AuxiliaryDivisibility {
+        /// The index of the auxiliary element.
+        auxiliary: usize,
+    },
+    /// An input polynomial has a nonzero remainder by the basis.
+    MembershipRemainder {
+        /// The index of the input polynomial.
+        input: usize,
+    },
+    /// A homogenized input polynomial of an affine v3 certificate has a
+    /// nonzero remainder by the auxiliary basis.
+    AuxiliaryMembershipRemainder {
+        /// The index of the input polynomial.
+        input: usize,
+    },
+    /// The S-polynomial of a pair has a nonzero remainder by the basis.
+    SpairRemainder {
+        /// The first index of the pair.
+        i: usize,
+        /// The second index of the pair.
+        j: usize,
+    },
+    /// The S-polynomial of a pair of auxiliary basis elements of an affine
+    /// v3 certificate has a nonzero remainder by the auxiliary basis.
+    AuxiliarySpairRemainder {
+        /// The first index of the pair.
+        i: usize,
+        /// The second index of the pair.
+        j: usize,
+    },
     /// A resource cap stopped the work.
     CapExceeded {
         /// The cap that stopped the work.
@@ -792,7 +1045,7 @@ impl fmt::Display for VerifyError {
             VerifyError::Format { first } => match first {
                 Some(byte) => write!(
                     f,
-                    "the bytes start with {byte:#04x}, which selects no certificate format"
+                    "the bytes start with {byte:#04x}, which selects no accepted certificate format"
                 ),
                 None => f.write_str("the bytes are empty"),
             },
@@ -876,6 +1129,64 @@ impl fmt::Display for VerifyError {
                 ),
                 None => write!(f, "{what} holds {found} entries, expected {expected}"),
             },
+            VerifyError::Kind { found } => {
+                write!(f, "the kind is {found}, the contract allows 0 or 1")
+            }
+            VerifyError::Auxiliary { index, fault } => {
+                write!(f, "auxiliary element {index}: {fault}")
+            }
+            VerifyError::HomogenizingExponent { at } => write!(
+                f,
+                "{at} has a term with a nonzero exponent of the last variable"
+            ),
+            VerifyError::DegreeTooLarge { input } => {
+                write!(f, "input polynomial {input} has a total degree above 65535")
+            }
+            VerifyError::BasisMembership { basis } => write!(
+                f,
+                "basis element {basis} has a nonzero remainder by the dehomogenized auxiliary basis"
+            ),
+            VerifyError::Coverage { auxiliary } => write!(
+                f,
+                "the leading monomial of auxiliary element {auxiliary} is not a multiple of a basis leading monomial"
+            ),
+            VerifyError::Coefficient { at, term, fault } => {
+                write!(f, "{at}, term {term}: {fault}")
+            }
+            VerifyError::NotHomogeneous { at } => write!(f, "{at} is not homogeneous"),
+            VerifyError::Contract {
+                what,
+                found,
+                expected,
+            } => write!(f, "{what} is \"{found}\", expected \"{expected}\""),
+            VerifyError::PrimeSection { error } => write!(f, "the prime section: {error}"),
+            VerifyError::Binding { fault } => {
+                write!(f, "the prime section does not bind: {fault}")
+            }
+            VerifyError::Divisibility { basis } => write!(
+                f,
+                "no leading monomial of the prime-field basis divides the leading monomial of basis element {basis}"
+            ),
+            VerifyError::AuxiliaryDivisibility { auxiliary } => write!(
+                f,
+                "no leading monomial of the prime-field basis divides the leading monomial of auxiliary element {auxiliary}"
+            ),
+            VerifyError::MembershipRemainder { input } => write!(
+                f,
+                "input polynomial {input} has a nonzero remainder by the basis"
+            ),
+            VerifyError::AuxiliaryMembershipRemainder { input } => write!(
+                f,
+                "input polynomial {input}, homogenized, has a nonzero remainder by the auxiliary basis"
+            ),
+            VerifyError::SpairRemainder { i, j } => write!(
+                f,
+                "the S-polynomial of pair ({i},{j}) has a nonzero remainder by the basis"
+            ),
+            VerifyError::AuxiliarySpairRemainder { i, j } => write!(
+                f,
+                "the S-polynomial of auxiliary pair ({i},{j}) has a nonzero remainder by the auxiliary basis"
+            ),
             VerifyError::CapExceeded { cap, limit } => {
                 write!(
                     f,

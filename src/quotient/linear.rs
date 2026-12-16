@@ -4,6 +4,7 @@ use std::fmt;
 use std::mem::size_of;
 
 use crate::compute::{ComputeError, ComputeLimits, TICK};
+use crate::poly::{Monomial, Polynomial};
 use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField};
 
 /// The resource meter shared by one finite quotient operation.
@@ -11,8 +12,8 @@ use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField};
 /// The caller charges the quotient basis before it constructs this meter.
 /// Temporary vectors and matrices charge themselves through [`reserve`].
 /// The count estimates live allocations and is not a process memory cap.
-pub(crate) struct QuotientBudget<'a> {
-    limits: &'a ComputeLimits,
+pub struct QuotientBudget<'a> {
+    pub(super) limits: &'a ComputeLimits,
     held: usize,
 }
 
@@ -22,6 +23,16 @@ impl<'a> QuotientBudget<'a> {
         let meter = QuotientBudget { limits, held };
         meter.check()?;
         Ok(meter)
+    }
+
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+
+    /// A nested operation starts with all outer allocations live.
+    /// After it returns, the caller charges only the values it keeps.
+    pub(super) fn child(&self, extra: usize) -> Result<Self, ComputeError> {
+        Self::new(self.limits, self.held.saturating_add(extra))
     }
 
     /// Charge an allocation before it is made.
@@ -75,41 +86,34 @@ pub struct MultiplicationMatrix<D: Domain = PrimeField> {
 }
 
 impl<D: Domain> MultiplicationMatrix<D> {
-    /// Build a matrix from columns of coordinates.
-    ///
-    /// The first coordinate is conventionally the residue class of `1`.
-    /// The constructor stores the columns in row-major order.
-    pub(crate) fn from_columns(
+    pub(super) fn zero(
         ring: PolynomialRing<D>,
-        columns: Vec<Vec<Option<D::Coeff>>>,
+        dimension: usize,
         budget: &mut QuotientBudget<'_>,
     ) -> Result<Self, ComputeError> {
-        let dimension = columns.len();
-        assert!(
-            columns.iter().all(|column| column.len() == dimension),
-            "matrix columns must have one entry per row"
-        );
-        let slots = dimension.saturating_mul(dimension);
-        let structural = slots.saturating_mul(size_of::<Option<D::Coeff>>());
-        let payload = columns.iter().fold(0usize, |bytes, column| {
-            bytes.saturating_add(coefficient_payload(&ring, column))
-        });
-        budget.reserve(structural.saturating_add(payload))?;
-        let mut entries = Vec::with_capacity(slots);
+        let slots = dimension
+            .checked_mul(dimension)
+            .ok_or(ComputeError::MemoryLimitExceeded)?;
+        budget.reserve(slots.saturating_mul(size_of::<Option<D::Coeff>>()))?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(slots)
+            .map_err(|_| ComputeError::MemoryLimitExceeded)?;
         for row in 0..dimension {
             if row.is_multiple_of(TICK) {
                 budget.check()?;
             }
-            for column in &columns {
-                entries.push(column[row].clone());
-            }
+            entries.resize((row + 1) * dimension, None);
         }
-        budget.check()?;
-        Ok(MultiplicationMatrix {
+        Ok(Self {
             ring,
             dimension,
             entries,
         })
+    }
+
+    pub(super) fn put(&mut self, row: usize, column: usize, value: D::Coeff) {
+        self.entries[row * self.dimension + column] = Some(value);
     }
 
     /// The coefficient ring used by the matrix.
@@ -138,44 +142,33 @@ impl<D: Domain> MultiplicationMatrix<D> {
     pub fn into_entries(self) -> Vec<Option<D::Coeff>> {
         self.entries
     }
-
-    /// Estimate the bytes of the entries allocation and its coefficients.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        entries_bytes(&self.ring, &self.entries)
-    }
-
-    /// Return one entry by row and column for internal arithmetic.
-    pub(crate) fn entry_value(&self, row: usize, column: usize) -> Option<&D::Coeff> {
-        self.entries[row * self.dimension + column].as_ref()
-    }
 }
 
-fn coefficient_payload<D: Domain>(ring: &PolynomialRing<D>, values: &[Option<D::Coeff>]) -> usize {
+/// The residue owns the coefficients. Their storage stays live in the output.
+pub(super) fn scatter<D: Domain>(
+    residue: Polynomial<D>,
+    meter: &mut QuotientBudget<'_>,
+    mut write: impl FnMut(&Monomial, D::Coeff),
+) -> Result<(), ComputeError> {
+    meter.child(residue.retained_bytes())?;
+    meter.reserve(residue.coefficient_bytes())?;
+    for (i, term) in residue.terms.into_iter().enumerate() {
+        if i.is_multiple_of(TICK) {
+            meter.check()?;
+        }
+        write(&term.mono, term.coeff);
+    }
+    Ok(())
+}
+
+pub(super) fn coefficient_payload<O: DomainOps>(ops: &O, values: &[Option<O::Coeff>]) -> usize {
     values.iter().fold(0usize, |bytes, value| {
         bytes.saturating_add(
             value
                 .as_ref()
-                .map_or(0, |coefficient| ring.ops().heap_bytes(coefficient)),
+                .map_or(0, |coefficient| ops.heap_bytes(coefficient)),
         )
     })
-}
-
-/// Estimate the bytes held by a row-major coefficient vector.
-pub(crate) fn entries_bytes<D: Domain>(
-    ring: &PolynomialRing<D>,
-    entries: &[Option<D::Coeff>],
-) -> usize {
-    let values = entries.iter().fold(0usize, |bytes, value| {
-        bytes.saturating_add(
-            value
-                .as_ref()
-                .map_or(0, |coefficient| ring.ops().heap_bytes(coefficient)),
-        )
-    });
-    entries
-        .len()
-        .saturating_mul(size_of::<Option<D::Coeff>>())
-        .saturating_add(values)
 }
 
 impl<D: Domain> fmt::Display for MultiplicationMatrix<D> {
@@ -204,7 +197,7 @@ impl<D: Domain> MultiplicationMatrix<D> {
     }
 
     fn write_entry(&self, row: usize, column: usize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.entry_value(row, column) {
+        match self.entries[row * self.dimension + column].as_ref() {
             Some(coefficient) => self.ring.ops().write(coefficient, f),
             None => f.write_str("0"),
         }
@@ -218,7 +211,7 @@ mod tests {
     use crate::ring::{Domain, DomainOps, Rationals};
 
     #[test]
-    fn rational_matrix_payload_is_reserved_before_cloning() {
+    fn rational_matrix_payload_is_reserved_before_transfer() {
         let ring = PolynomialRing::<Rationals>::rationals(["x"]).expect("the rational ring builds");
         let source = ring
             .parse_polynomial("123456789012345678901234567890*x")
@@ -234,12 +227,11 @@ mod tests {
         let limits =
             ComputeLimits::of_budget(&Budget::new().memory_limit(structural + payload - 1));
         let mut budget = QuotientBudget::new(&limits, 0).expect("the empty meter fits");
-        let error = MultiplicationMatrix::<Rationals>::from_columns(
-            ring,
-            vec![vec![Some(coefficient)]],
-            &mut budget,
-        )
-        .expect_err("the payload must be charged before the clone");
+        let mut matrix = MultiplicationMatrix::zero(ring, 1, &mut budget)
+            .expect("the matrix slots fit without the payload");
+        let error = scatter(source, &mut budget, |_, value| matrix.put(0, 0, value))
+            .expect_err("the payload must fit before the matrix takes the coefficient");
+        assert_eq!(matrix.entry(0, 0), None);
         assert_eq!(error, ComputeError::MemoryLimitExceeded);
     }
 }

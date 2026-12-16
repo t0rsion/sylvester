@@ -42,12 +42,11 @@ impl Signature {
     }
 }
 
-/// One polynomial with its signature and its place in the basis.
+/// A polynomial with its signature.
 #[derive(Clone, Debug)]
 pub(crate) struct LabeledPoly {
     pub(crate) sig: Signature,
     pub(crate) poly: crate::poly::Polynomial,
-    pub(crate) index: usize,
 }
 
 #[cfg(test)]

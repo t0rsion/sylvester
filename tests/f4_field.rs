@@ -1,14 +1,13 @@
-//! Reference tests for the F4 field context (design section 8.3).
+//! Reference tests for the F4 field context (design section 8).
 //!
 //! Every operation is compared against a `u128` model that reduces with
-//! `%`. The checks run through the `FieldOps` trait, which is the
-//! interface the reduction kernel sees.
+//! `%` after each operation.
 
 #[allow(dead_code)]
 #[path = "../src/compute/f4/field.rs"]
 mod field;
 
-use field::{FieldOps, Small31, applications_before_sweep};
+use field::Small31;
 use proptest::prelude::*;
 
 /// The modulus the release gate measures, 2^30 + 3.
@@ -52,11 +51,9 @@ fn inv_model(a: u32, p: u32) -> u32 {
 }
 
 /// One modular multiply through the kernel's `axpy` path.
-fn mul_via_axpy<F: FieldOps<Coeff = u32>>(ctx: &F, a: u32, b: u32) -> u32 {
+fn mul_via_axpy(ctx: &Small31, a: u32, b: u32) -> u32 {
     let mut acc = [0u64; 1];
-    let mut shoup = Vec::new();
-    ctx.precompute(&[a], &mut shoup);
-    ctx.axpy(&mut acc, &[0], &[a], &shoup, b);
+    ctx.axpy(&mut acc, &[0], &[a], b);
     ctx.reduce_acc(acc[0])
 }
 
@@ -76,7 +73,7 @@ impl XorShift {
     }
 }
 
-fn check_all_pairs<F: FieldOps<Coeff = u32>>(ctx: &F, p: u32) {
+fn check_all_pairs(ctx: &Small31, p: u32) {
     for a in 0..p {
         for b in 0..p {
             assert_eq!(ctx.add(a, b), add_model(a, b, p), "add, p = {p}");
@@ -93,7 +90,7 @@ fn small_primes_agree_on_every_operand_pair() {
     }
 }
 
-fn check_edge_values<F: FieldOps<Coeff = u32>>(ctx: &F, p: u32) {
+fn check_edge_values(ctx: &Small31, p: u32) {
     let edges = [0, 1, 2, p / 2, p - 2, p - 1];
     for a in edges {
         for b in edges {
@@ -118,9 +115,8 @@ fn large_primes_agree_on_the_edge_values() {
 #[test]
 fn reduce_acc_agrees_on_the_boundary_values() {
     for p in LARGE_PRIMES.iter().chain(SMALL_PRIMES.iter()).copied() {
-        let shoup = Small31::new(p);
+        let ctx = Small31::new(p);
         let p64 = p as u64;
-        let widest = (p64 - 1) + shoup.applications_between_sweeps() * (p64 - 1);
         for x in [
             0,
             1,
@@ -130,10 +126,10 @@ fn reduce_acc_agrees_on_the_boundary_values() {
             2 * p64 - 1,
             2 * p64,
             1 << 32,
-            widest,
+            u64::MAX - 1,
             u64::MAX,
         ] {
-            assert_eq!(shoup.reduce_acc(x), reduce_model(x, p), "p = {p}, x = {x}");
+            assert_eq!(ctx.reduce_acc(x), reduce_model(x, p), "p = {p}, x = {x}");
         }
     }
 }
@@ -166,29 +162,11 @@ fn inverse_is_correct_at_the_benchmark_modulus() {
 }
 
 /// Apply `rows` through the kernel and through a per-element model.
-///
-/// The caller's sweep rule is the one section 3.7 states: count the
-/// applications since the scatter or the last sweep, and sweep when the
-/// count reaches `applications_between_sweeps`.
-fn check_axpy<F: FieldOps<Coeff = u32>>(
-    ctx: &F,
-    p: u32,
-    len: usize,
-    rows: &[(Vec<u32>, Vec<u32>)],
-    factors: &[u32],
-) {
+fn check_axpy(ctx: &Small31, p: u32, len: usize, rows: &[(Vec<u32>, Vec<u32>)], factors: &[u32]) {
     let mut acc = vec![0u64; len];
     let mut model = vec![0u32; len];
-    let mut shoup = Vec::new();
-    let mut applied = 0u64;
     for ((cols, vals), &factor) in rows.iter().zip(factors) {
-        if applied == ctx.applications_between_sweeps() {
-            ctx.sweep(&mut acc);
-            applied = 0;
-        }
-        ctx.precompute(vals, &mut shoup);
-        ctx.axpy(&mut acc, cols, vals, &shoup, factor);
-        applied += 1;
+        ctx.axpy(&mut acc, cols, vals, factor);
         for (&c, &w) in cols.iter().zip(vals) {
             let lane = model[c as usize];
             model[c as usize] = add_model(lane, mul_model(factor, w, p), p);
@@ -241,82 +219,14 @@ fn axpy_holds_for_the_extreme_coefficients() {
     check_axpy(&Small31::new(p), p, len, &rows, &factors);
 }
 
-/// A column may not repeat inside one row: the sweep bound counts one
-/// addend per lane per application.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "strictly increasing")]
 fn repeated_columns_are_rejected() {
     let ctx = Small31::new(BENCH_P);
     let vals = [1u32, 2];
-    let mut shoup = Vec::new();
-    ctx.precompute(&vals, &mut shoup);
     let mut acc = [0u64; 4];
-    ctx.axpy(&mut acc, &[1, 1], &vals, &shoup, 3);
-}
-
-/// The sweep reduces every lane, whatever the lane holds.
-#[test]
-fn the_sweep_reduces_every_lane() {
-    let ctx = Small31::new(BENCH_P);
-    let p64 = BENCH_P as u64;
-    let mut acc = vec![0, 1, p64 - 1, p64, p64 + 7, 2 * p64 - 1, 1 << 40, u64::MAX];
-    let want: Vec<u32> = acc.iter().map(|&x| reduce_model(x, BENCH_P)).collect();
-    ctx.sweep(&mut acc);
-    for (lane, want) in acc.iter().zip(&want) {
-        assert_eq!(*lane, *want as u64);
-    }
-}
-
-/// A debug build catches the caller that does not sweep at the bound.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "needed a sweep")]
-fn a_missing_sweep_fails_in_a_debug_build() {
-    let ctx = Small31::new(BENCH_P);
-    let vals = [BENCH_P - 1];
-    let mut shoup = Vec::new();
-    ctx.precompute(&vals, &mut shoup);
-    // The lane is past the value one more application can hold, which is
-    // the state the application count exists to prevent.
-    let mut acc = [u64::MAX];
-    ctx.axpy(&mut acc, &[0], &vals, &shoup, BENCH_P - 1);
-}
-
-#[test]
-fn the_shoup_kernel_sweeps_above_two_to_the_thirty_two() {
-    for p in LARGE_PRIMES {
-        let ctx = Small31::new(p);
-        let n = ctx.applications_between_sweeps();
-        assert!(n > 1 << 32, "p = {p}, n = {n}");
-        let p64 = p as u64;
-        let addend = 2 * p64 - 1;
-        assert_eq!(n, (u64::MAX - (p64 - 1)) / addend);
-        assert!((p64 - 1).checked_add(n * addend).is_some());
-        assert!((p64 - 1).checked_add((n + 1) * addend).is_none());
-    }
-}
-
-/// The bound on a narrow accumulator, where the safe count is small
-/// enough to drive to the last application.
-#[test]
-fn the_sweep_bound_is_exact_on_a_narrow_accumulator() {
-    for capacity in [255u64, 4095, u16::MAX as u64] {
-        for start in [0u64, 1, 7, 100] {
-            for addend in [1u64, 2, 9, 64, 1000] {
-                if start > capacity {
-                    continue;
-                }
-                let n = applications_before_sweep(capacity, start, addend);
-                let mut lane = start;
-                for _ in 0..n {
-                    lane += addend;
-                    assert!(lane <= capacity, "{capacity} {start} {addend}");
-                }
-                assert!(lane + addend > capacity, "{capacity} {start} {addend}");
-            }
-        }
-    }
+    ctx.axpy(&mut acc, &[1, 1], &vals, 3);
 }
 
 proptest! {
@@ -365,16 +275,19 @@ proptest! {
     }
 
     #[test]
-    fn the_sweep_bound_is_exact(
-        capacity in 1u64..u64::MAX,
-        start in 0u64..1000,
-        addend in 1u64..1_000_000,
+    fn axpy_matches_the_model_from_any_lane(
+        pi in 0usize..LARGE_PRIMES.len(),
+        start in any::<u64>(),
+        value in any::<u32>(),
+        factor in any::<u32>(),
     ) {
-        prop_assume!(start <= capacity);
-        let n = applications_before_sweep(capacity, start, addend) as u128;
-        let (capacity, start, addend) = (capacity as u128, start as u128, addend as u128);
-        prop_assert!(start + n * addend <= capacity);
-        prop_assert!(start + (n + 1) * addend > capacity);
+        let p = LARGE_PRIMES[pi];
+        let (value, factor) = (value % p, factor % p);
+        let field = Small31::new(p);
+        let expected = add_model(reduce_model(start, p), mul_model(value, factor, p), p);
+        let mut acc = [start];
+        field.axpy(&mut acc, &[0], &[value], factor);
+        prop_assert_eq!(field.reduce_acc(acc[0]), expected);
     }
 
     #[test]

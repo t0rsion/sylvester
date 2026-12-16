@@ -22,6 +22,7 @@
 use std::time::Duration;
 
 use num_bigint::BigInt;
+use num_traits::Zero;
 use proptest::prelude::*;
 use sylvester::{
     Budget, ComputeOptions, Domain, GroebnerBasis, HilbertError, HilbertSeries, PolynomialRing,
@@ -485,13 +486,9 @@ fn a_base_case_charges_the_vector_it_allocates() {
     );
 }
 
-/// A product of pure powers charges every factor and every product.
-///
-/// The four generators are pure powers of distinct variables, so the
-/// numerator is the product of the four factors `1 - t^16384`. The
-/// product holds 65,533 coefficients, past the limit below.
+/// The numerator of four pure powers is (1 - t^16384)^4.
 #[test]
-fn a_product_of_pure_powers_charges_its_factors() {
+fn a_product_of_pure_powers_charges_its_dense_result() {
     const DEGREE: u16 = 16_384;
     let ring = prime_ring(&["x1", "x2", "x3", "x4"]);
     let mut polynomials = Vec::new();
@@ -514,6 +511,20 @@ fn a_product_of_pure_powers_charges_its_factors() {
         basis.hilbert_series(Budget::new().timeout(Duration::ZERO)),
         Err(HilbertError::Timeout)
     );
+    let series = series(&basis);
+    let degree = usize::from(DEGREE);
+    assert_eq!(series.numerator().len(), 4 * degree + 1);
+    assert_eq!(
+        series
+            .numerator()
+            .iter()
+            .step_by(degree)
+            .cloned()
+            .collect::<Vec<_>>(),
+        numerator(&[1, -4, 6, -4, 1])
+    );
+    assert_eq!(series.dimension(), Some(0));
+    assert_eq!(series.multiplicity(), Some(BigInt::from(DEGREE).pow(4)));
 }
 
 /// Two calls on one basis return one value.
@@ -541,6 +552,57 @@ fn monomial_ideal(variables: &[&str], exponents: &[Vec<u16>]) -> GroebnerBasis {
         .expect("a monomial ideal fits every budget")
 }
 
+/// Inclusion-exclusion over the original monomials. A subset contributes
+/// all multiples of its lcm, with sign given by the subset size.
+fn check_pole(series: &HilbertSeries, generators: &[Vec<u16>]) {
+    let mut coefficients = Vec::new();
+    for subset in 0usize..1 << generators.len() {
+        let mut lcm = vec![0; series.denominator_power()];
+        for (index, monomial) in generators.iter().enumerate() {
+            if subset & (1 << index) != 0 {
+                for (slot, &exponent) in lcm.iter_mut().zip(monomial) {
+                    *slot = (*slot).max(exponent);
+                }
+            }
+        }
+        let degree = lcm.into_iter().map(usize::from).sum::<usize>();
+        if degree >= coefficients.len() {
+            coefficients.resize_with(degree + 1, BigInt::zero);
+        }
+        coefficients[degree] += if subset.count_ones().is_multiple_of(2) {
+            1
+        } else {
+            -1
+        };
+    }
+    while coefficients.last().is_some_and(Zero::is_zero) {
+        coefficients.pop();
+    }
+    assert_eq!(series.numerator(), coefficients);
+    assert_cancelled(series, coefficients);
+}
+
+/// A zero sum allows exact division by 1 - t using prefix sums.
+fn assert_cancelled(series: &HilbertSeries, mut coefficients: Vec<BigInt>) {
+    let mut dimension = series.denominator_power();
+    while !coefficients.is_empty() {
+        let mut sum = BigInt::zero();
+        for coefficient in &mut coefficients {
+            sum += &*coefficient;
+            coefficient.clone_from(&sum);
+        }
+        if !sum.is_zero() {
+            assert_eq!(series.dimension(), Some(dimension));
+            assert_eq!(series.multiplicity(), Some(sum));
+            return;
+        }
+        coefficients.pop();
+        dimension -= 1;
+    }
+    assert_eq!(series.dimension(), None);
+    assert_eq!(series.multiplicity(), None);
+}
+
 proptest! {
     /// The coefficients count the standard monomials of random monomial
     /// ideals in three and four variables, up to degree 8.
@@ -550,6 +612,7 @@ proptest! {
     ) {
         let basis = monomial_ideal(&["x", "y", "z"], &exponents);
         let series = basis.hilbert_series(Budget::new()).expect("it fits");
+        check_pole(&series, &exponents);
         for (degree, count) in standard_monomials(&basis, 8).iter().enumerate() {
             prop_assert_eq!(series.coefficient(degree as u32), BigInt::from(*count));
         }
@@ -561,55 +624,55 @@ proptest! {
     ) {
         let basis = monomial_ideal(&["w", "x", "y", "z"], &exponents);
         let series = basis.hilbert_series(Budget::new()).expect("it fits");
+        check_pole(&series, &exponents);
         for (degree, count) in standard_monomials(&basis, 8).iter().enumerate() {
             prop_assert_eq!(series.coefficient(degree as u32), BigInt::from(*count));
         }
     }
 }
 
-/// The colon branch of a chain returns the closed form.
-///
-/// `L = (x^d*y, z)` in `k[x, y, z]` gives `R / L = k[x, y] / (x^d*y)`,
-/// whose series is `(1 - t^(d+1)) / (1 - t)^2`. Over `(1 - t)^3` the
-/// numerator is `(1 - t^(d+1))*(1 - t) = 1 - t - t^(d+1) + t^(d+2)`. The
-/// recursion reaches it one colon at a time: the pivot is `x`, and
-/// `L : x = (x^(d-1)*y, z)`, so the chain is `d` nodes deep.
+/// For disjoint supports the numerator is (1 - t^(d+1)) (1 - t).
 #[test]
-fn a_colon_chain_returns_the_closed_form() {
-    const DEGREE: usize = 300;
-    let basis = chain_basis(DEGREE as u16);
-    let series = basis
-        .hilbert_series(Budget::new())
-        .expect("300 nodes fit every budget");
-
-    let mut expected = vec![BigInt::from(0); DEGREE + 3];
-    expected[0] = BigInt::from(1);
-    expected[1] = BigInt::from(-1);
-    expected[DEGREE + 1] = BigInt::from(-1);
-    expected[DEGREE + 2] = BigInt::from(1);
-    assert_eq!(series.numerator(), expected.as_slice());
-    assert_eq!(series.denominator_power(), 3);
-    assert_eq!(series.dimension(), Some(1));
-    assert_eq!(series.multiplicity(), Some(BigInt::from(DEGREE + 1)));
-}
-
-/// A colon chain of 65,535 nodes reports its budget and does not abort.
-///
-/// The chain is deeper than the calling stack holds, so the worklist runs
-/// on the heap. The descent charges about 128 bytes of generator sets and
-/// one frame per node, which stays under the limit below. The numerators
-/// the chain builds on the way back hold 65,538 coefficients each, so the
-/// memo passes the limit after a few of them and the call reports it.
-#[test]
-fn a_deep_colon_chain_reports_its_budget() {
-    let basis = chain_basis(u16::MAX);
+fn a_large_mixed_monomial_and_a_disjoint_variable_fit_the_budget() {
+    for degree in [300, u16::MAX] {
+        let basis = chain_basis(degree);
+        let series = basis
+            .hilbert_series(Budget::new().memory_limit(64 << 20))
+            .unwrap();
+        let d = usize::from(degree);
+        let mut expected = vec![BigInt::from(0); d + 3];
+        expected[0] = BigInt::from(1);
+        expected[1] = BigInt::from(-1);
+        expected[d + 1] = BigInt::from(-1);
+        expected[d + 2] = BigInt::from(1);
+        assert_eq!(series.numerator(), expected.as_slice());
+        assert_eq!(series.denominator_power(), 3);
+        assert_eq!(series.dimension(), Some(1));
+        assert_eq!(series.multiplicity(), Some(BigInt::from(d + 1)));
+    }
     assert_eq!(
-        basis.hilbert_series(Budget::new().memory_limit(64 << 20)),
+        chain_basis(u16::MAX).hilbert_series(Budget::new().memory_limit(1 << 20)),
         Err(HilbertError::MemoryLimitExceeded)
     );
 }
 
-/// The basis `[x^degree*y, z]`, whose colon chain is `degree` nodes deep.
+/// The generators have degree d and their lcm has degree d + 1.
+#[test]
+fn a_large_shared_power_splits_in_one_step() {
+    let d = u16::MAX;
+    let basis = monomial_ideal(&["x", "y"], &[vec![d, 0], vec![d - 1, 1]]);
+    let series = basis
+        .hilbert_series(Budget::new().memory_limit(64 << 20))
+        .unwrap();
+    let mut expected = vec![BigInt::from(0); usize::from(d) + 2];
+    expected[0] = BigInt::from(1);
+    expected[usize::from(d)] = BigInt::from(-2);
+    expected[usize::from(d) + 1] = BigInt::from(1);
+    assert_eq!(series.numerator(), expected.as_slice());
+    assert_eq!(series.dimension(), Some(1));
+    assert_eq!(series.multiplicity(), Some(BigInt::from(d - 1)));
+}
+
 fn chain_basis(degree: u16) -> GroebnerBasis {
     let ring = prime_ring(&["x", "y", "z"]);
     let polynomials = vec![

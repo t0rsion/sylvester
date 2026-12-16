@@ -97,6 +97,9 @@ pub(crate) trait Trace {
     /// (contract section 9.2).
     fn restart(&mut self);
 
+    /// The original generator at each seeded basis index, before any batch.
+    fn seeded(&mut self, _sources: &[u32]) {}
+
     /// The rows of the batch that is about to reduce.
     fn rows(&mut self, rows: &BatchRows<'_>);
 

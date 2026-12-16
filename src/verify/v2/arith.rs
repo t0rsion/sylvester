@@ -27,13 +27,36 @@ const POLL_TERMS: usize = 1 << 20;
 /// two exponents cannot wrap before the bound test.
 pub(super) type Exp = u32;
 
+/// One nonzero exponent ordered by variable index, then exponent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SupportEntry(u32);
+
+impl SupportEntry {
+    /// Pack a validated variable index and nonzero exponent.
+    pub(super) fn new(variable: u32, exponent: Exp) -> Self {
+        debug_assert!(variable <= u32::from(u16::MAX));
+        debug_assert!((1..=MAX_EXP as Exp).contains(&exponent));
+        Self((variable << 16) | exponent)
+    }
+
+    /// Read the variable index.
+    pub(super) fn variable(self) -> u32 {
+        self.0 >> 16
+    }
+
+    /// Read the exponent.
+    fn exponent(self) -> Exp {
+        self.0 & MAX_EXP as Exp
+    }
+}
+
 /// A monomial as a sparse support.
 ///
 /// The entries hold one (variable, exponent) pair per variable with a
 /// nonzero exponent, sorted by variable index ascending.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Mono {
-    entries: Vec<(u32, Exp)>,
+    entries: Vec<SupportEntry>,
     degree: u64,
 }
 
@@ -41,9 +64,12 @@ impl Mono {
     /// Build a monomial from its support.
     ///
     /// The caller keeps the two support rules: the variable indices
-    /// increase, and every exponent is in [1, 65535].
-    pub(super) fn from_support(entries: Vec<(u32, Exp)>) -> Self {
-        let degree = entries.iter().map(|&(_, e)| u64::from(e)).sum();
+    /// increase, and each entry holds a nonzero exponent.
+    pub(super) fn from_support(entries: Vec<SupportEntry>) -> Self {
+        let degree = entries
+            .iter()
+            .map(|entry| u64::from(entry.exponent()))
+            .sum();
         Mono { entries, degree }
     }
 
@@ -61,46 +87,25 @@ impl Mono {
     ///
     /// The larger degree is greater. At equal degree the variables are
     /// scanned from the last one back, and the smaller exponent at the
-    /// first difference is greater.
+    /// first difference is greater. A larger variable index in one support
+    /// means a positive exponent where the other support has zero.
     pub(super) fn cmp_grevlex(&self, other: &Mono) -> Ordering {
-        match self.degree.cmp(&other.degree) {
-            Ordering::Equal => {}
-            other => return other,
-        }
-        let (mut i, mut j) = (self.entries.len(), other.entries.len());
-        loop {
-            match (i, j) {
-                (0, 0) => return Ordering::Equal,
-                (0, _) => return Ordering::Greater,
-                (_, 0) => return Ordering::Less,
-                _ => {}
-            }
-            let (left_var, left_exp) = self.entries[i - 1];
-            let (right_var, right_exp) = other.entries[j - 1];
-            match left_var.cmp(&right_var) {
-                Ordering::Greater => return Ordering::Less,
-                Ordering::Less => return Ordering::Greater,
-                Ordering::Equal => match left_exp.cmp(&right_exp) {
-                    Ordering::Equal => {
-                        i -= 1;
-                        j -= 1;
-                    }
-                    Ordering::Less => return Ordering::Greater,
-                    Ordering::Greater => return Ordering::Less,
-                },
-            }
-        }
+        self.degree
+            .cmp(&other.degree)
+            .then_with(|| other.entries.iter().rev().cmp(self.entries.iter().rev()))
     }
 
     /// Report whether this monomial divides `other`.
     pub(super) fn divides(&self, other: &Mono) -> bool {
         let mut j = 0;
-        for &(var, exp) in &self.entries {
-            while j < other.entries.len() && other.entries[j].0 < var {
+        for &entry in &self.entries {
+            let var = entry.variable();
+            let exp = entry.exponent();
+            while j < other.entries.len() && other.entries[j].variable() < var {
                 j += 1;
             }
             match other.entries.get(j) {
-                Some(&(other_var, other_exp)) if other_var == var && other_exp >= exp => j += 1,
+                Some(other) if other.variable() == var && other.exponent() >= exp => j += 1,
                 _ => return false,
             }
         }
@@ -111,7 +116,7 @@ impl Mono {
     pub(super) fn shares_variable(&self, other: &Mono) -> bool {
         let (mut i, mut j) = (0, 0);
         while i < self.entries.len() && j < other.entries.len() {
-            match self.entries[i].0.cmp(&other.entries[j].0) {
+            match self.entries[i].variable().cmp(&other.entries[j].variable()) {
                 Ordering::Less => i += 1,
                 Ordering::Greater => j += 1,
                 Ordering::Equal => return true,
@@ -133,12 +138,16 @@ impl Mono {
             let left = self.entries.get(i).copied();
             let right = other.entries.get(j).copied();
             let entry = match (left, right) {
-                (Some(a), Some(b)) if a.0 == b.0 => {
+                (Some(a), Some(b)) if a.variable() == b.variable() => {
                     i += 1;
                     j += 1;
-                    (a.0, a.1 + b.1)
+                    let sum = a.exponent() + b.exponent();
+                    if u64::from(sum) > MAX_EXP {
+                        return Err(VerifyError::ExponentOverflow { max: MAX_EXP });
+                    }
+                    SupportEntry::new(a.variable(), sum)
                 }
-                (Some(a), Some(b)) if a.0 < b.0 => {
+                (Some(a), Some(b)) if a.variable() < b.variable() => {
                     i += 1;
                     a
                 }
@@ -152,10 +161,7 @@ impl Mono {
                 }
                 (None, None) => unreachable!("the loop runs while one side has entries"),
             };
-            if u64::from(entry.1) > MAX_EXP {
-                return Err(VerifyError::ExponentOverflow { max: MAX_EXP });
-            }
-            degree += u64::from(entry.1);
+            degree += u64::from(entry.exponent());
             entries.push(entry);
         }
         Ok(Mono { entries, degree })
@@ -178,12 +184,16 @@ impl Mono {
             let left = self.entries.get(i).copied();
             let right = other.entries.get(j).copied();
             let entry = match (left, right) {
-                (Some(a), Some(b)) if a.0 == b.0 => {
+                (Some(a), Some(b)) if a.variable() == b.variable() => {
                     i += 1;
                     j += 1;
-                    (a.0, a.1 + b.1)
+                    let sum = a.exponent() + b.exponent();
+                    if u64::from(sum) > MAX_EXP {
+                        return Err(VerifyError::ExponentOverflow { max: MAX_EXP });
+                    }
+                    SupportEntry::new(a.variable(), sum)
                 }
-                (Some(a), Some(b)) if a.0 < b.0 => {
+                (Some(a), Some(b)) if a.variable() < b.variable() => {
                     i += 1;
                     a
                 }
@@ -197,9 +207,6 @@ impl Mono {
                 }
                 (None, None) => unreachable!("the loop runs while one side has entries"),
             };
-            if u64::from(entry.1) > MAX_EXP {
-                return Err(VerifyError::ExponentOverflow { max: MAX_EXP });
-            }
             support += 1;
             match target.entries.get(target_index) {
                 Some(expected) if *expected == entry => target_index += 1,
@@ -218,25 +225,25 @@ impl Mono {
             let left = self.entries.get(i).copied();
             let right = other.entries.get(j).copied();
             match (left, right) {
-                (Some(a), Some(b)) if a.0 == b.0 => {
-                    let entry = (a.0, a.1.max(b.1));
-                    degree += u64::from(entry.1);
+                (Some(a), Some(b)) if a.variable() == b.variable() => {
+                    let entry = a.max(b);
+                    degree += u64::from(entry.exponent());
                     entries.push(entry);
                     i += 1;
                     j += 1;
                 }
-                (Some(a), Some(b)) if a.0 < b.0 => {
-                    degree += u64::from(a.1);
+                (Some(a), Some(b)) if a.variable() < b.variable() => {
+                    degree += u64::from(a.exponent());
                     entries.push(a);
                     i += 1;
                 }
                 (Some(a), None) => {
-                    degree += u64::from(a.1);
+                    degree += u64::from(a.exponent());
                     entries.push(a);
                     i += 1;
                 }
                 (_, Some(b)) => {
-                    degree += u64::from(b.1);
+                    degree += u64::from(b.exponent());
                     entries.push(b);
                     j += 1;
                 }
@@ -254,20 +261,22 @@ impl Mono {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut degree = 0;
         let mut j = 0;
-        for &(var, exp) in &self.entries {
-            while j < divisor.entries.len() && divisor.entries[j].0 < var {
+        for &entry in &self.entries {
+            let var = entry.variable();
+            let exp = entry.exponent();
+            while j < divisor.entries.len() && divisor.entries[j].variable() < var {
                 j += 1;
             }
             let taken = match divisor.entries.get(j) {
-                Some(&(divisor_var, divisor_exp)) if divisor_var == var => {
+                Some(divisor) if divisor.variable() == var => {
                     j += 1;
-                    divisor_exp
+                    divisor.exponent()
                 }
                 _ => 0,
             };
             if exp > taken {
-                let entry = (var, exp - taken);
-                degree += u64::from(entry.1);
+                let entry = SupportEntry::new(var, exp - taken);
+                degree += u64::from(entry.exponent());
                 entries.push(entry);
             }
         }
@@ -275,12 +284,15 @@ impl Mono {
     }
 
     /// The exponent vector, one entry per variable.
-    pub(super) fn dense(&self, nvars: usize) -> Vec<Exp> {
+    fn into_dense(self, nvars: usize) -> crate::verify::Mono {
         let mut exps = vec![0; nvars];
-        for &(var, exp) in &self.entries {
-            exps[var as usize] = exp;
+        for entry in &self.entries {
+            exps[entry.variable() as usize] = entry.exponent();
         }
-        exps
+        crate::verify::Mono {
+            exps,
+            deg: self.degree,
+        }
     }
 }
 
@@ -335,12 +347,21 @@ impl Poly {
         self.terms.first().map(|term| term.coeff)
     }
 
-    /// The terms as a coefficient and a dense exponent vector each.
-    pub(super) fn into_dense(self, nvars: usize) -> Vec<(u64, Vec<Exp>)> {
-        self.terms
-            .into_iter()
-            .map(|term| (term.coeff, term.mono.dense(nvars)))
-            .collect()
+    /// Expand the support once, after all obligations hold.
+    pub(super) fn into_dense(
+        self,
+        nvars: usize,
+        meter: &mut Meter,
+    ) -> Result<crate::verify::Poly, VerifyError> {
+        let mut terms = Vec::with_capacity(self.terms.len());
+        for term in self.terms {
+            meter.charge((1 + nvars + term.mono.support()) as u64)?;
+            terms.push(crate::verify::Term {
+                coeff: term.coeff,
+                mono: term.mono.into_dense(nvars),
+            });
+        }
+        Ok(crate::verify::Poly { terms })
     }
 }
 
@@ -441,106 +462,6 @@ pub(super) fn add(
     Ok(Poly::new(terms))
 }
 
-struct OwnedMerger<'a> {
-    left: std::vec::IntoIter<Term>,
-    right: std::vec::IntoIter<Term>,
-    a_term: Option<Term>,
-    b_term: Option<Term>,
-    terms: Vec<Term>,
-    modulus: u64,
-    meter: &'a mut Meter,
-    consumed: usize,
-}
-
-impl<'a> OwnedMerger<'a> {
-    fn new(a: Poly, b: Poly, modulus: u64, meter: &'a mut Meter, room: usize) -> Self {
-        let mut left = a.terms.into_iter();
-        let mut right = b.terms.into_iter();
-        let a_term = left.next();
-        let b_term = right.next();
-        OwnedMerger {
-            left,
-            right,
-            a_term,
-            b_term,
-            terms: Vec::with_capacity(room),
-            modulus,
-            meter,
-            consumed: 0,
-        }
-    }
-
-    fn run(mut self) -> Result<Poly, VerifyError> {
-        while self.a_term.is_some() && self.b_term.is_some() {
-            self.step()?;
-        }
-        self.finish()?;
-        Ok(Poly::new(self.terms))
-    }
-
-    fn step(&mut self) -> Result<(), VerifyError> {
-        poll_terms(self.meter, self.consumed)?;
-        let left = self.a_term.as_ref().expect("the term is present");
-        let right = self.b_term.as_ref().expect("the term is present");
-        charge_monos(self.meter, &left.mono, &right.mono)?;
-        match left.mono.cmp_grevlex(&right.mono) {
-            Ordering::Greater => {
-                self.terms
-                    .push(self.a_term.take().expect("the term is present"));
-                self.consumed += 1;
-            }
-            Ordering::Less => {
-                self.terms
-                    .push(self.b_term.take().expect("the term is present"));
-                self.consumed += 1;
-            }
-            Ordering::Equal => {
-                let left = self.a_term.take().expect("the term is present");
-                let right = self.b_term.take().expect("the term is present");
-                let coeff = add_mod(left.coeff, right.coeff, self.modulus);
-                self.consumed += 2;
-                if coeff != 0 {
-                    self.terms.push(Term {
-                        coeff,
-                        mono: left.mono,
-                    });
-                }
-            }
-        }
-        self.advance();
-        Ok(())
-    }
-
-    fn advance(&mut self) {
-        if self.a_term.is_none() {
-            self.a_term = self.left.next();
-        }
-        if self.b_term.is_none() {
-            self.b_term = self.right.next();
-        }
-    }
-
-    fn finish(&mut self) -> Result<(), VerifyError> {
-        if let Some(term) = self.a_term.take() {
-            poll_terms(self.meter, self.consumed + 1)?;
-            self.terms.push(term);
-        }
-        for (index, term) in self.left.by_ref().enumerate() {
-            poll_terms(self.meter, self.consumed + index + 2)?;
-            self.terms.push(term);
-        }
-        if let Some(term) = self.b_term.take() {
-            poll_terms(self.meter, self.consumed + 1)?;
-            self.terms.push(term);
-        }
-        for (index, term) in self.right.by_ref().enumerate() {
-            poll_terms(self.meter, self.consumed + index + 2)?;
-            self.terms.push(term);
-        }
-        Ok(())
-    }
-}
-
 /// Add two owned polynomials by moving their terms into the result.
 ///
 /// The charged capacity and merge order match the borrowed merge. Consuming the
@@ -555,7 +476,63 @@ pub(super) fn add_owned(
     let room = a.term_count() + b.term_count();
     meter.charge((room as u64).max(1))?;
     meter.check_intermediate(room)?;
-    OwnedMerger::new(a, b, modulus, meter, room).run()
+    let mut left = a.terms.into_iter();
+    let mut right = b.terms.into_iter();
+    let mut terms = Vec::with_capacity(room);
+    let mut consumed = 0;
+    while let (Some(left_term), Some(right_term)) =
+        (left.as_slice().first(), right.as_slice().first())
+    {
+        poll_terms(meter, consumed)?;
+        charge_monos(meter, &left_term.mono, &right_term.mono)?;
+        consumed += match left_term.mono.cmp_grevlex(&right_term.mono) {
+            Ordering::Greater => {
+                terms.push(left.next().expect("the term is present"));
+                1
+            }
+            Ordering::Less => {
+                terms.push(right.next().expect("the term is present"));
+                1
+            }
+            Ordering::Equal => {
+                let coeff = add_mod(left_term.coeff, right_term.coeff, modulus);
+                let mut term = left.next().expect("the term is present");
+                drop(right.next());
+                if coeff != 0 {
+                    term.coeff = coeff;
+                    terms.push(term);
+                }
+                2
+            }
+        };
+    }
+
+    let tail = if left.as_slice().is_empty() {
+        right
+    } else {
+        left
+    };
+    append_tail(&mut terms, tail, consumed, meter)?;
+    Ok(Poly::new(terms))
+}
+
+fn append_tail(
+    terms: &mut Vec<Term>,
+    tail: std::vec::IntoIter<Term>,
+    consumed: usize,
+    meter: &Meter,
+) -> Result<(), VerifyError> {
+    // A bulk move fits before the next required deadline poll.
+    let until_poll = POLL_TERMS - consumed % POLL_TERMS;
+    if tail.len() < until_poll {
+        terms.extend(tail);
+    } else {
+        for (index, term) in tail.enumerate() {
+            poll_terms(meter, consumed + index + 1)?;
+            terms.push(term);
+        }
+    }
+    Ok(())
 }
 
 struct ScaledMerger<'a, 'b> {
@@ -804,7 +781,12 @@ mod tests {
     use crate::verify::limits::Limits;
 
     fn mono(entries: &[(u32, Exp)]) -> Mono {
-        Mono::from_support(entries.to_vec())
+        Mono::from_support(
+            entries
+                .iter()
+                .map(|&(variable, exponent)| SupportEntry::new(variable, exponent))
+                .collect(),
+        )
     }
 
     fn meter() -> Meter {

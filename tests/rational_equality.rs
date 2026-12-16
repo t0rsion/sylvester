@@ -11,7 +11,7 @@ fn check_texts(
     variables: &[&str],
     generators: &[&str],
     basis: &[&str],
-) -> Result<sylvester::RationalEqualityCheck, EqualityCheckError> {
+) -> Result<sylvester::EqualityCheck<Rationals>, EqualityCheckError> {
     let ring = PolynomialRing::rationals(variables).expect("the variable names are valid");
     let generators: Vec<_> = generators
         .iter()
@@ -40,6 +40,32 @@ fn equal_ideals_return_exact_origins() {
     assert_eq!(result.input().generators().len(), 2);
     assert_eq!(result.basis().len(), 2);
     assert!(result.metrics().final_working_bytes > 0);
+}
+
+#[test]
+fn redundant_generators_keep_their_cofactor_positions_under_a_small_budget() {
+    let ring = PolynomialRing::rationals(["x", "y"]).unwrap();
+    let x = ring.generator(0).unwrap();
+    let y = ring.generator(1).unwrap();
+    let basis = GroebnerBasis::<Rationals>::from_polynomials(&ring, vec![x.clone()], Budget::new())
+        .unwrap();
+    let mut generators = vec![x; 2048];
+    generators[0] = ring.zero();
+    let ideal = ring.ideal(generators.clone()).unwrap();
+    let budget = || Budget::new().memory_limit(4 << 20);
+    let check = ideal.check_basis_equality(&basis, budget()).unwrap();
+    let row = &check.origins()[0];
+    assert_eq!(row.len(), generators.len());
+    assert!(row[0].is_zero());
+    assert_eq!(row[1], ring.one());
+    assert!(row[2..].iter().all(Polynomial::is_zero));
+
+    generators.push(y);
+    let larger = ring.ideal(generators).unwrap();
+    assert_eq!(
+        larger.check_basis_equality(&basis, budget()),
+        Err(EqualityCheckError::ReverseMembership { generator: 2048 })
+    );
 }
 
 #[test]

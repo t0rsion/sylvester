@@ -1,7 +1,6 @@
 """The error mapping of `docs/rational-design.md` section 9.3, row by row."""
 
 import pytest
-
 import sylvester
 
 
@@ -137,6 +136,7 @@ def test_every_class_of_the_package_shares_one_base():
         sylvester.RingError,
         sylvester.ParseError,
         sylvester.BasisError,
+        sylvester.RecordError,
         sylvester.CertificateInvalid,
         sylvester.BudgetExhausted,
         sylvester.Timeout,
@@ -150,6 +150,7 @@ def test_every_class_of_the_package_shares_one_base():
         sylvester.RingError,
         sylvester.ParseError,
         sylvester.BasisError,
+        sylvester.RecordError,
         sylvester.CertificateInvalid,
     ]:
         assert issubclass(cls, ValueError)

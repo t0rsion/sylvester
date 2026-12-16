@@ -50,6 +50,7 @@ monomial. It reports partiality through `ComputeError`:
 - `Timeout` and `MemoryLimitExceeded` report exhausted budgets;
 - `ExponentLimit` reports an F4 exponent above 65,535;
 - `TableFull` reports a monomial table with no remaining `u32` identifier.
+- `IndexLimit` reports a row or pool with no remaining index.
 
 No condition truncates a basis or matrix silently.
 
@@ -106,8 +107,8 @@ variable count and the largest input exponent.
 ### 3.4 Table boundaries
 
 The basis, pair-update workspace, and symbolic batch use distinct tables.
-Functions that cross a boundary copy exponent content and intern it in the
-destination table. An ID never crosses by value.
+Each table interprets its own IDs. Operations that span tables read the
+packed exponents in place and intern the result in the destination.
 
 ## 4. Basis state
 
@@ -115,9 +116,10 @@ destination table. An ID never crosses by value.
 stores parallel monomial and coefficient slices. Coefficients are reduced
 modulo \(p\). A live basis element is monic.
 
-The lead index groups leading monomials by degree and divisibility mask. A
-lookup returns a divisor, preferring a shorter reducer where the choice is
-otherwise valid.
+The lead index groups leading monomials by degree. Lookup takes the first
+live divisor in increasing degree, then basis index. If the two tables use
+different thresholds, lookup computes the query mask with the basis thresholds.
+Only the quotient enters the symbolic table.
 
 Inserting a new leading monomial retires any live elements it makes redundant.
 Retired elements remain addressable until no queued pair or trace can refer to
@@ -175,9 +177,10 @@ The builder reuses allocations between batches. No row owns a monomial vector.
 `Small31` implements arithmetic for \(p<2^{31}\). Coefficients are `u32`.
 Dense accumulators are `u64`.
 
-Pivot application uses Shoup multiplication. A precomputed quotient gives the
-high half of one product without division. The kernel periodically reduces the
-accumulator so every lane remains within the proven `u64` bound.
+Pivot application adds a `u64` product to the accumulator lane. On overflow,
+it adds the residue of \(2^{64}\) modulo \(p\) to the low word. The low word
+is then below the product, which bounds the corrected word below \(2^{64}\).
+Barrett reduction computes the coefficient when elimination reads the lane.
 
 Unit tests compare this arithmetic with direct `u128` products. Random sparse
 matrices compare with an independent dense elimination at small primes and at
@@ -189,13 +192,26 @@ The kernel reduces lower rows against the upper pivot block. New leading
 columns install new pivots. Zero rows disappear. Surviving pivots are sorted by
 their leading columns before insertion.
 
-For an uncertified run, a batch may reduce independent lower rows in parallel
-when its work estimate reaches the internal threshold. Each worker owns its
-accumulator. The caller's memory limit charges those accumulators before
-allocation.
+For large batches, parallel workers reduce groups of lower rows against
+the fixed upper pivots. The calling thread reduces each result against
+the new pivots in row order. A new pivot has zero in every upper pivot
+column, so the second pass preserves those zeros.
 
-Trace recording disables parallel reduction. A certificate records a fixed
-operation sequence, so certified execution stays serial.
+Over an odd prime, up to four rows share one walk over the pivot tails.
+A single worker can install pivots after each group. The next group
+reduces against those pivots too. Only the current group needs storage
+for partially reduced rows.
+
+Over \(\mathbb F_2\), a word holds one column of up to 64 rows. An XOR
+applies the pivot to every row with a set bit in that column.
+
+When the projected binary rows are dense enough, each word of a new pivot
+holds up to 64 consecutive columns. Each new pivot has zero in all earlier pivot
+columns. A forward pass in insertion order therefore clears each pivot
+column once. A reverse pass clears the later pivot columns from earlier rows.
+
+Trace recording keeps the original serial walk. A certificate records the
+individual operations in that order.
 
 Final interreduction uses the same matrix and field kernel. It reduces every
 tail, normalizes pivots, and converts the result to public `Polynomial` values.
@@ -211,7 +227,8 @@ For one lane width, the engine performs:
 5. Build and reduce the sparse matrix.
 6. Insert new pivots and update pairs.
 7. Repeat until the pair set is empty or the basis is `{1}`.
-8. Interreduce and sort the live basis.
+8. Return the unit or empty basis directly. Otherwise interreduce and
+   sort the live basis.
 
 Every accepted nonunit pivot has a leading monomial outside the current
 leading-monomial ideal. Thus insertion gives a strict ascending chain of
@@ -233,10 +250,13 @@ The memory estimate includes:
 - parallel worker accumulators;
 - trace storage during certification.
 
-The engine checks projected allocations before growth where practical. If a
-batch exceeds the limit, the engine requeues its second half, releases the
-failed batch capacity, and retries. A one-pair batch that still exceeds the
-limit returns `MemoryLimitExceeded`.
+The worker charge applies during projection. The engine checks the workspace
+with that charge before the workers start and after their output buffers grow.
+If a matrix exceeds the limit, the engine requeues half the selected pairs,
+releases the failed batch capacity, and retries. An unrecorded run can also
+retry after reduction, before basis insertion. A recorded run cannot discard
+steps already sent to the trace. If one pair still exceeds the limit, the
+engine returns `MemoryLimitExceeded`.
 
 The estimate counts owned capacities. It is not a process RSS limit.
 
@@ -269,8 +289,8 @@ own decoder, arithmetic, polynomial type, monomial type, and order. Acceptance
 establishes both ideal inclusions, Buchberger's criterion, and reduced canonical
 form.
 
-Classic certification remains `sylv-gb-cert-v1`. No certificate schema covers
-the rationals.
+Classic certification uses `sylv-gb-cert-v1`. Rational certification uses
+[`sylv-gb-cert-v3`](certificate-v3.md), which embeds a v2 certificate.
 
 ## 14. Validation
 
@@ -290,8 +310,8 @@ The external gate runs `cyclic-7`, `katsura-9`, `eco-9`, and `noon-6` over
 120 s time limit. It requires geometric-mean F4 time at most 5 times msolve and
 worst-case time at most 10 times msolve.
 
-Those ratios are release thresholds, not measurements. The current measured
-record is `benchmarks/gb-comparison/REPORT.md`.
+The [gate report](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-16-gate/REPORT.md)
+lists the measured ratios and the memory limit used for the run.
 
 ## 15. Non-goals
 
@@ -301,6 +321,6 @@ The design does not claim:
 - equality between the memory estimate and process RSS;
 - performance outside the recorded benchmark;
 - stable API compatibility;
-- rational coefficients or rational certificates;
+- direct F4 elimination over rational coefficients;
 - configurable monomial orders;
 - GPU or distributed execution.

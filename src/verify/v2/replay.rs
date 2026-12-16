@@ -8,7 +8,7 @@
 
 use super::Ctx;
 use super::arith::{self, Mono, Poly};
-use super::decode::{Pool, Reader, bounded, capped};
+use super::decode::{Pool, Reader, add_count, bounded, capped};
 use crate::verify::error::{BasisFault, BinaryFault, Cap, NodeFault, VerifyError};
 use crate::verify::limits::Meter;
 
@@ -45,9 +45,8 @@ impl Nodes {
         })
     }
 
-    /// Count one reference to a node, and free the value when the last
-    /// reference is gone.
-    fn use_once(&mut self, src: usize, meter: &mut Meter) -> Result<(), VerifyError> {
+    /// Count one reference and return the value on its final use.
+    fn use_once(&mut self, src: usize, meter: &mut Meter) -> Result<Option<Poly>, VerifyError> {
         meter.charge(1)?;
         if self.uses[src] == 0 {
             return Err(VerifyError::Trace {
@@ -56,12 +55,10 @@ impl Nodes {
             });
         }
         self.uses[src] -= 1;
-        if self.uses[src] == 0
-            && let Some(value) = self.values[src].take()
-        {
-            meter.release(value.term_count());
+        if self.uses[src] == 0 {
+            return Ok(self.values[src].take());
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -92,7 +89,9 @@ pub(super) fn trace(
             },
         )?;
         for src in decoded.sources {
-            nodes.use_once(src, &mut ctx.meter)?;
+            if let Some(value) = nodes.use_once(src, &mut ctx.meter)? {
+                ctx.meter.release(value.term_count());
+            }
         }
         ctx.meter.hold(decoded.value.term_count())?;
         nodes.values.push(Some(decoded.value));
@@ -330,13 +329,12 @@ fn comb_step_count(
         });
     }
     let count = capped(count, ctx.limits.max_comb_steps, Cap::CombSteps)?;
-    *steps_total += count;
-    if *steps_total > ctx.limits.max_trace_steps {
-        return Err(VerifyError::CapExceeded {
-            cap: Cap::TraceSteps,
-            limit: ctx.limits.max_trace_steps,
-        });
-    }
+    add_count(
+        steps_total,
+        count,
+        ctx.limits.max_trace_steps,
+        Cap::TraceSteps,
+    )?;
     if count > reader.remaining() {
         return Err(VerifyError::MalformedBinary {
             reason: BinaryFault::Truncated,
@@ -406,7 +404,7 @@ pub(super) fn basis(
 fn basis_count(reader: &mut Reader<'_>, ctx: &mut Ctx<'_>) -> Result<usize, VerifyError> {
     let count = reader.varint(&mut ctx.meter)?;
     let count = capped(count, ctx.limits.max_basis, Cap::BasisElements)?;
-    if pair_count(count) > ctx.limits.max_pairs as u64 {
+    if pair_count(count) > ctx.limits.max_pairs as u128 {
         return Err(VerifyError::CapExceeded {
             cap: Cap::Pairs,
             limit: ctx.limits.max_pairs,
@@ -430,10 +428,12 @@ fn take_basis_value(
     let id = bounded(id, nodes.values.len(), "basis node id")?;
     let terms = nodes.value(id)?.term_count();
     ctx.meter.charge((terms as u64).max(1))?;
-    let value = nodes.value(id)?.clone();
-    nodes.use_once(id, &mut ctx.meter)?;
-    ctx.meter.hold(value.term_count())?;
-    Ok(value)
+    if let Some(value) = nodes.use_once(id, &mut ctx.meter)? {
+        // The basis keeps the existing live charge when it takes ownership.
+        return Ok(value);
+    }
+    ctx.meter.hold(terms)?;
+    Ok(nodes.value(id)?.clone())
 }
 
 fn check_node_uses(nodes: &Nodes, ctx: &mut Ctx<'_>) -> Result<(), VerifyError> {
@@ -450,12 +450,9 @@ fn check_node_uses(nodes: &Nodes, ctx: &mut Ctx<'_>) -> Result<(), VerifyError> 
 }
 
 /// The number of unordered pairs of a basis of `count` elements.
-pub(super) fn pair_count(count: usize) -> u64 {
-    let count = count as u64;
-    if count < 2 {
-        return 0;
-    }
-    count * (count - 1) / 2
+pub(super) fn pair_count(count: usize) -> u128 {
+    let count = count as u128;
+    count * count.saturating_sub(1) / 2
 }
 
 /// Check that G is monic, sorted, minimal, and interreduced.
@@ -551,4 +548,18 @@ pub(super) fn lead_matches(
     let (matches, support) = mono.mul_matches(lead, target)?;
     meter.charge((support + target.support()).max(1) as u64)?;
     Ok(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_count_covers_every_basis_count_before_the_pair_cap() {
+        assert_eq!(pair_count(0), 0);
+        assert_eq!(pair_count(1), 0);
+        assert_eq!(pair_count(2), 1);
+        let count = usize::MAX;
+        assert_eq!(pair_count(count), (count / 2) as u128 * count as u128);
+    }
 }

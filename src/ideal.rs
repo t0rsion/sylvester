@@ -1,6 +1,7 @@
 //! Ideals and the bases computed from them.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::certificate::{CertifiedGroebnerBasis, CertifyError};
 use crate::compute::{
@@ -31,12 +32,35 @@ use crate::ring::{Domain, ModularLift, PolynomialRing, PrimeField, RationalMeta,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ideal<D: Domain = PrimeField> {
     ring: PolynomialRing<D>,
-    generators: Vec<Polynomial<D>>,
+    // Checked and certified results share the matched input.
+    generators: Arc<Vec<Polynomial<D>>>,
 }
 
 impl<D: Domain> Ideal<D> {
+    /// Check that a candidate is the reduced Gröbner basis of this ideal.
+    ///
+    /// The check tests both inclusions. The result retains the input, basis,
+    /// and exact cofactors that express the basis in the input generators.
+    /// This library check produces no independent certificate. Tracking
+    /// cofactors can cost more than computing the basis.
+    pub fn check_basis_equality(
+        &self,
+        basis: &GroebnerBasis<D>,
+        budget: Budget,
+    ) -> Result<crate::EqualityCheck<D>, crate::EqualityCheckError> {
+        crate::equality::check_basis(
+            self.clone(),
+            std::borrow::Cow::Borrowed(basis),
+            &ComputeLimits::of_budget(&budget),
+            0,
+        )
+    }
+
     pub(crate) fn new(ring: PolynomialRing<D>, generators: Vec<Polynomial<D>>) -> Self {
-        Ideal { ring, generators }
+        Ideal {
+            ring,
+            generators: Arc::new(generators),
+        }
     }
 
     /// The ring the ideal lives in.
@@ -119,24 +143,90 @@ impl Ideal<PrimeField> {
         &self,
         options: ComputeOptions,
     ) -> Result<CertifiedGroebnerBasis, CertifyError> {
-        compute::groebner_basis_certified(&self.ring, &self.generators, &options)
+        compute::groebner_basis_certified(self, &options)
     }
 }
 
 impl Ideal<Rationals> {
-    /// Check that a candidate is the reduced basis of this input ideal.
+    /// Certify that `basis` is the reduced Gröbner basis of this ideal.
     ///
-    /// The check tracks exact origin cofactors over `Q` and tests both
-    /// ideal inclusions. It retains the input, basis, and origin witnesses.
-    /// This is a library check, not an independent certificate. It can be
-    /// much more expensive than the multimodular computation; a finite
-    /// budget is appropriate for inputs of unknown cost.
-    pub fn check_basis_equality(
+    /// The call writes a `sylv-gb-cert-v3` certificate and runs the
+    /// independent verifier on it in the same call. Acceptance establishes
+    /// that the generators and `basis` generate the same ideal of
+    /// `Q[x_1, ..., x_n]`, and that `basis` is the reduced Gröbner basis of
+    /// that ideal under grevlex. `docs/certificate-v3.md` states the
+    /// contract. The returned basis is the one the verifier accepted, and the
+    /// call compared it and the generators term by term with the lists it
+    /// was given.
+    ///
+    /// The certificate has kind 0 when every generator and every element of
+    /// `basis` is homogeneous. The call then runs a certified F4 computation
+    /// on the cleared generators modulo a prime, and the verifier uses it to
+    /// bound dimensions. Otherwise the certificate has kind 1. The call
+    /// homogenizes the generators with one new last variable, computes the
+    /// reduced basis `H` of the homogenized ideal with the multimodular
+    /// driver, and certifies `H` the same way. `H` is usually larger than
+    /// `basis`, and its size is the cost of kind 1. The driver is a
+    /// heuristic. The verifier checks its output, so a wrong `H` is a
+    /// rejection and never a wrong acceptance.
+    ///
+    /// Certification is a check of one candidate. It does not certify the
+    /// driver that produced the candidate. A candidate that fails is
+    /// [`RationalCertifyError::Inconclusive`],
+    /// [`RationalCertifyError::AuxiliaryRejected`], or
+    /// [`RationalCertifyError::Rejected`], and each says what it covers.
+    /// Only `Rejected` refutes the candidate.
+    ///
+    /// The deadline, the memory limit, and the cancellation token of
+    /// `options` cover the whole call: the prime field runs, the driver in
+    /// kind 1, the writer, and the verifier. The thread count is the number
+    /// of prime runs the driver starts at once. It changes no byte of the
+    /// certificate.
+    ///
+    /// ```
+    /// use sylvester::{PolynomialRing, RationalOptions};
+    ///
+    /// let ring = PolynomialRing::rationals(["a", "b", "c", "d"])?;
+    /// let ideal = ring.ideal([
+    ///     ring.parse_polynomial("a*c - b^2")?,
+    ///     ring.parse_polynomial("a*d - b*c")?,
+    ///     ring.parse_polynomial("b*d - c^2")?,
+    /// ])?;
+    /// let basis = ideal.groebner_basis(RationalOptions::new())?;
+    /// let certified = ideal.certify_basis(&basis, RationalOptions::new())?;
+    /// assert!(!certified.is_affine());
+    /// let verified = sylvester::verify::verify_rational(certified.certificate())?;
+    /// assert_eq!(verified.input().len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// [`RationalCertifyError::Inconclusive`]: crate::RationalCertifyError::Inconclusive
+    /// [`RationalCertifyError::AuxiliaryRejected`]: crate::RationalCertifyError::AuxiliaryRejected
+    /// [`RationalCertifyError::Rejected`]: crate::RationalCertifyError::Rejected
+    pub fn certify_basis(
         &self,
         basis: &GroebnerBasis<Rationals>,
-        budget: Budget,
-    ) -> Result<crate::RationalEqualityCheck, crate::EqualityCheckError> {
-        crate::rational_check::check_basis(&self.ring, &self.generators, basis, budget)
+        options: RationalOptions,
+    ) -> Result<crate::CertifiedRationalBasis, crate::RationalCertifyError> {
+        crate::rational_certify::certify_basis(self, basis, &options)
+    }
+
+    /// Compute the reduced Gröbner basis with the multimodular driver and
+    /// certify it.
+    ///
+    /// The call is [`Ideal::groebner_basis`] followed by
+    /// [`Ideal::certify_basis`] under one budget. The driver is a
+    /// heuristic. Acceptance by the verifier is what establishes the result,
+    /// and a basis the driver got wrong is an error, not a returned value.
+    /// A failure says nothing about the ideal when it reports exhaustion or
+    /// [`RationalCertifyError::Inconclusive`].
+    ///
+    /// [`RationalCertifyError::Inconclusive`]: crate::RationalCertifyError::Inconclusive
+    pub fn groebner_basis_certified(
+        &self,
+        options: RationalOptions,
+    ) -> Result<crate::CertifiedRationalBasis, crate::RationalCertifyError> {
+        crate::rational_certify::groebner_basis_certified(self, &options)
     }
 
     /// Compute the reduced Gröbner basis under grevlex.
@@ -147,8 +237,9 @@ impl Ideal<Rationals> {
     /// remainder theorem, and lifts each residue to a rational number.
     ///
     /// The result is a heuristic. No isolated verifier checks the vote
-    /// over the leading monomials, the combination, or the lift, and there
-    /// is no certified path over `Q`.
+    /// over the leading monomials, the combination, or the lift. Use
+    /// [`Ideal::certify_basis`] or [`Ideal::groebner_basis_certified`] for
+    /// a basis the `sylv-gb-cert-v3` verifier accepts.
     /// [`GroebnerBasis::lift`] carries the counters of the run and
     /// [`Established`], which names what the stopping rule observed.
     /// [`RationalStop::ContainsInput`] is the stronger of the two rules,

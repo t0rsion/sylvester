@@ -1,4 +1,6 @@
 use super::*;
+use crate::certificate::CertifyError;
+use crate::compute::ComputeError;
 use crate::compute::ComputeLimits;
 use crate::compute::f4::solve_recorded;
 
@@ -31,6 +33,38 @@ fn write_certificate(ring: &PolynomialRing, input: &[Polynomial]) -> (Vec<u8>, V
     let (basis, _) = solve_recorded(ring, input, &limits, &mut recorder).expect("the run finishes");
     let (bytes, _) = assemble(ring, input, &basis, recorder).expect("the writer holds");
     (bytes, basis)
+}
+
+#[test]
+fn the_recorder_passes_the_engine_deadline_to_the_writer() {
+    use std::time::{Duration, Instant};
+
+    let ring = ring();
+    let input = polys(&ring, &["x^2*y", "x*y^2"]);
+    let limits = ComputeLimits {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..ComputeLimits::default()
+    };
+    let mut recorder = Recorder::new(&ring, &input, &limits);
+    solve_recorded(&ring, &input, &limits, &mut recorder).unwrap();
+    let (_, budget) = recorder.finish().unwrap();
+    assert_eq!(budget.limits.deadline, limits.deadline);
+}
+
+#[test]
+fn division_reports_tail_exponent_overflow() {
+    let ring = ring();
+    let input = ring.parse_polynomial("x^65535*y").expect("the input fits");
+    let basis = ring
+        .parse_polynomial("x^65535 + y^65535")
+        .expect("the divisor fits");
+    let result = super::divide::divide(&input, &[basis], &WriterBudget::unlimited(ring.nvars()));
+    assert!(matches!(
+        result,
+        Err(CertifyError::Engine(ComputeError::ExponentLimit {
+            limit: 65535
+        }))
+    ));
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -196,6 +230,7 @@ fn a_restart_releases_what_the_dropped_nodes_held() {
     let ring = ring();
     let input = polys(&ring, &["x^2*y", "x*y^2"]);
     let mut recorder = Recorder::new(&ring, &input, &ComputeLimits::default());
+    recorder.seeded(&[1, 0]);
     let seeded = recorder.held_bytes();
     assert!(seeded > 0, "the seed writes one node per generator");
 

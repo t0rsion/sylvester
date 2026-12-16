@@ -46,7 +46,25 @@ Run the slow oracle sweeps:
 ```sh
 taskset -c 16-31 cargo +1.92 test --release --test differential -- --ignored
 taskset -c 16-31 cargo +1.92 test --release --test f4_engine -- --ignored
+taskset -c 16-31 cargo +1.92 test --release --test adversarial -- --ignored
 ```
+
+## Lean receipts
+
+Build the release CLI, then run the receipt checks from a Mathlib project.
+The [proof guide](lean-receipts.md) records the Lean and Mathlib revisions.
+Set `MATHLIB_PROJECT` to the project directory.
+
+```sh
+taskset -c 16-31 cargo +1.92 build --release --locked -p sylvester-cli
+root=$PWD
+(cd "$MATHLIB_PROJECT" && taskset -c 16-31 lake env bash \
+  "$root/scripts/check-lean.sh" "$root/target/release/sylv")
+```
+
+The script imports the generated modules, checks downstream proofs, and
+checks axiom dependencies. Lean must reject a changed solution list and
+a changed remainder.
 
 ## Python and benchmark tools
 
@@ -68,16 +86,30 @@ python -m unittest discover -s benchmarks/gb-comparison -p 'test_*.py'
 
 ## Packages and privacy
 
-Build the library package and test its extracted source. Cargo cannot package
-the CLI until the matching library version exists on crates.io. Test the CLI
-in the workspace before publication, then package it after the library reaches
-the index. Build and install the Python wheel and source distribution in fresh
-environments. The release workflow repeats the wheel smoke test on every
-supported operating system.
+Check the manifest versions, path dependency versions, and citation
+with Python 3.11 or later. Package both crates together in a fresh target
+directory. On repeated builds of the same version, Cargo can reuse an
+older library from its temporary registry when it verifies the CLI.
+
+```sh
+python3 scripts/check-version.py
+package_target=$(mktemp -d)
+taskset -c 16-31 cargo +1.92 package -p sylvester -p sylvester-cli \
+  --locked --target-dir "$package_target"
+```
+
+Cargo verifies both packages with the matching library. Test the CLI in the
+workspace and run the library tests from the extracted crate. Build and install
+the Python wheel and source distribution in fresh environments. The release
+workflow repeats the wheel smoke test on every supported operating system.
 
 Pull requests and manual runs execute the release builds and checks without
 publishing. A pushed version tag runs those checks, then publishes the crates
 and creates the GitHub release. The tagged commit must be an ancestor of `main`.
+The tag check requires a dated changelog entry. Publication waits for
+each crate to appear in the sparse index. The workflow downloads the
+published archives and checks their registry checksums and Git revisions
+before attaching them to the release.
 
 The release workflow emits these GitHub release assets. `<tag>` includes the
 leading `v`, and `<version>` does not:

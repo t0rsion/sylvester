@@ -6,6 +6,32 @@ use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
 
 use crate::compute::{ComputeLimits, RunError};
+use crate::ring::rational::limb_bytes;
+
+/// Estimate the two bounds, four Euclidean registers, quotient, remainder,
+/// and a product of two modulus-sized integers. Coefficients lift one at a time.
+pub(super) fn scratch_bytes(modulus: &BigInt) -> usize {
+    limb_bytes(modulus).saturating_mul(10)
+}
+
+/// Bounds shared by all coefficients lifted with one modulus.
+pub(super) struct Bounds<'a> {
+    modulus: &'a BigInt,
+    magnitude: BigInt,
+    negative_cutoff: BigInt,
+}
+
+impl<'a> Bounds<'a> {
+    pub(super) fn new(modulus: &'a BigInt) -> Self {
+        let magnitude = ((modulus - 1u32) / 2u32).sqrt();
+        let negative_cutoff = modulus - &magnitude;
+        Self {
+            modulus,
+            magnitude,
+            negative_cutoff,
+        }
+    }
+}
 
 /// Lift `residue` modulo `modulus` to a rational number, or report no
 /// lift.
@@ -17,34 +43,42 @@ use crate::compute::{ComputeLimits, RunError};
 /// the answer is unique when it exists.
 ///
 /// The search is the extended Euclidean algorithm on `(modulus, residue)`,
-/// stopped at the first remainder at or below `A`. The result is then
-/// checked against every condition above, so a pair the search produces
-/// and the conditions reject is reported as no lift rather than returned.
+/// stopped at the first remainder at or below `A`. The candidate's bounds
+/// and reduced form are checked. The Euclidean invariant supplies the
+/// congruence and denominator invertibility conditions.
 ///
 /// A lift that succeeds is the right answer only if `modulus` is large
 /// enough for the true value. Nothing here can know that.
 ///
 /// The Euclidean loop runs on integers the size of the modulus, so
 /// `limits` stops it. No lift is `Ok(None)`. A stopped loop is `Err`.
-pub(crate) fn reconstruct(
+pub(super) fn reconstruct(
     residue: &BigInt,
-    modulus: &BigInt,
+    bounds: &Bounds<'_>,
     limits: &ComputeLimits,
 ) -> Result<Option<BigRational>, RunError> {
+    let modulus = bounds.modulus;
+    let bound = &bounds.magnitude;
     debug_assert!(
         !residue.is_negative() && residue < modulus,
         "the residue is reduced"
     );
-    let bound = ((modulus - 1u32) / 2u32).sqrt();
+    if let Some(stop) = limits.stop() {
+        return Err(stop);
+    }
     if bound.is_zero() {
         return Ok(None);
     }
+    if residue <= bound {
+        return Ok(Some(BigRational::from_integer(residue.clone())));
+    }
+    if residue >= &bounds.negative_cutoff {
+        return Ok(Some(BigRational::from_integer(residue - modulus)));
+    }
 
-    let (numerator, denominator) = euclidean_candidate(residue, modulus, &bound, limits)?;
-    Ok(
-        valid_candidate(&numerator, &denominator, residue, modulus, &bound)
-            .then(|| BigRational::new_raw(numerator, denominator)),
-    )
+    let (numerator, denominator) = euclidean_candidate(residue, modulus, bound, limits)?;
+    Ok(valid_candidate(&numerator, &denominator, bound)
+        .then(|| BigRational::new_raw(numerator, denominator)))
 }
 
 fn euclidean_candidate(
@@ -61,10 +95,9 @@ fn euclidean_candidate(
             return Err(stop);
         }
         step += 1;
-        let quotient = &r0 / &r1;
-        let r = r0 - &quotient * &r1;
+        let (quotient, r) = r0.div_rem(&r1);
         r0 = std::mem::replace(&mut r1, r);
-        let t = t0 - &quotient * &t1;
+        let t = t0 - quotient * &t1;
         t0 = std::mem::replace(&mut t1, t);
     }
 
@@ -75,19 +108,14 @@ fn euclidean_candidate(
     })
 }
 
-fn valid_candidate(
-    numerator: &BigInt,
-    denominator: &BigInt,
-    residue: &BigInt,
-    modulus: &BigInt,
-    bound: &BigInt,
-) -> bool {
+// The EEA invariant supplies congruence. If a divisor divides the denominator
+// and modulus, it also divides the numerator, so reduced form supplies
+// denominator invertibility.
+fn valid_candidate(numerator: &BigInt, denominator: &BigInt, bound: &BigInt) -> bool {
     denominator.is_positive()
         && denominator <= bound
-        && &numerator.abs() <= bound
+        && numerator.magnitude() <= bound.magnitude()
         && numerator.gcd(denominator).is_one()
-        && denominator.gcd(modulus).is_one()
-        && (numerator - residue * denominator) % modulus == BigInt::zero()
 }
 
 #[cfg(test)]
@@ -99,7 +127,8 @@ mod tests {
 
     /// The lift under no limit.
     fn lift(residue: &BigInt, modulus: &BigInt) -> Option<BigRational> {
-        reconstruct(residue, modulus, &ComputeLimits::default()).expect("no limit stops it")
+        reconstruct(residue, &Bounds::new(modulus), &ComputeLimits::default())
+            .expect("no limit stops it")
     }
 
     fn integer(value: i64) -> BigInt {
@@ -141,6 +170,15 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_integer_at_the_bound_lifts() {
+        let modulus = integer(101);
+        assert_eq!(
+            lift(&integer(94), &modulus),
+            Some(BigRational::from_integer(integer(-7)))
+        );
+    }
+
+    #[test]
     fn a_negative_numerator_lifts_as_itself() {
         let modulus = integer(1_000_003);
         let residue = residue_of(-5, 3, &modulus);
@@ -174,7 +212,7 @@ mod tests {
         let residue = residue_of(-5, 3, &modulus);
         let limits = ComputeLimits::of_budget(&Budget::new().timeout(Duration::ZERO));
         assert_eq!(
-            reconstruct(&residue, &modulus, &limits).map(|lifted| lifted.is_some()),
+            reconstruct(&residue, &Bounds::new(&modulus), &limits).map(|lifted| lifted.is_some()),
             Err(RunError::Compute(crate::ComputeError::Timeout))
         );
     }

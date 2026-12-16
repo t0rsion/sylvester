@@ -1,7 +1,6 @@
 """Shared input systems for the sylvester test suite."""
 
 import pytest
-
 import sylvester
 
 

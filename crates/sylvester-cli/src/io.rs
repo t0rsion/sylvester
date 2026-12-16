@@ -8,7 +8,7 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const READ_CHUNK: usize = 16 * 1024;
+const IO_CHUNK: usize = 16 * 1024;
 const TEMP_ATTEMPTS: usize = 100;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -89,13 +89,21 @@ impl From<io::Error> for ReadError {
 /// deadline is checked before and after each read without a platform API.
 pub(crate) fn read_bytes<R: Read>(mut reader: R, limits: ReadLimits) -> Result<Vec<u8>, ReadError> {
     let mut bytes = Vec::new();
-    let mut chunk = [0u8; READ_CHUNK];
+    let mut chunk = [0u8; IO_CHUNK];
     loop {
         check_limits(&bytes, &limits)?;
         let size = read_size(bytes.len(), &limits);
-        let count = reader.read(&mut chunk[..size])?;
+        let count = match reader.read(&mut chunk[..size]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         check_deadline(&limits)?;
         if count == 0 {
+            // The next operation charges retained capacity. Pipe framing
+            // must not change how much of its budget remains.
+            if limits.memory.is_some() {
+                bytes.shrink_to_fit();
+            }
             return Ok(bytes);
         }
         append_chunk(&mut bytes, &chunk[..count], &limits)?;
@@ -111,6 +119,7 @@ pub(crate) fn read_text<R: Read>(reader: R, limits: ReadLimits) -> Result<String
 
 /// Open and read a bounded byte source from a path.
 pub(crate) fn read_path_bytes(path: &Path, limits: ReadLimits) -> Result<Vec<u8>, ReadError> {
+    check_deadline(&limits)?;
     let file = File::open(path)?;
     check_deadline(&limits)?;
     reject_metadata_size(&file, &limits)?;
@@ -124,70 +133,83 @@ pub(crate) fn read_path_text(path: &Path, limits: ReadLimits) -> Result<String, 
     String::from_utf8(bytes).map_err(|_| ReadError::InvalidUtf8)
 }
 
-/// Reject certificate and result paths that resolve to one target.
-pub(crate) fn reject_same_targets(
-    certificate: Option<&Path>,
-    result: Option<&Path>,
-) -> Result<(), TargetConflict> {
-    let (Some(certificate), Some(result)) = (certificate, result) else {
-        return Ok(());
-    };
-    if same_target(certificate, result) {
-        return Err(TargetConflict {
-            certificate: certificate.to_path_buf(),
-            result: result.to_path_buf(),
-        });
-    }
-    Ok(())
+/// A synced file in the destination directory. Dropping it cancels publication.
+#[derive(Debug)]
+pub(crate) struct Staged<'a> {
+    destination: &'a Path,
+    temporary: Option<PathBuf>,
 }
 
-/// Two output paths that name one file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TargetConflict {
-    /// The certificate path supplied by the caller.
-    pub(crate) certificate: PathBuf,
-    /// The result path supplied by the caller.
-    pub(crate) result: PathBuf,
-}
+impl<'a> Staged<'a> {
+    pub(crate) fn new(
+        destination: &'a Path,
+        deadline: Option<Instant>,
+        render: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let permissions = output_permissions(destination)?;
+        let (temporary, file) = create_temporary(destination)?;
+        let staged = Self {
+            destination,
+            temporary: Some(temporary),
+        };
+        // Close the file before the guard attempts cleanup, including on Windows.
+        let result = permissions
+            .map_or(Ok(()), |p| file.set_permissions(p))
+            .and_then(|()| write_checked(&file, deadline, render))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        result?;
+        Ok(staged)
+    }
 
-impl std::fmt::Display for TargetConflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "certificate path {} and result path {} name the same file",
-            self.certificate.display(),
-            self.result.display()
-        )
+    pub(crate) fn publish(mut self) -> io::Result<()> {
+        let temporary = self
+            .temporary
+            .as_ref()
+            .expect("a staged file publishes once");
+        // Rendering may have taken long enough for the target to change.
+        output_permissions(self.destination)?;
+        fs::rename(temporary, self.destination)?;
+        self.temporary = None;
+        Ok(())
     }
 }
 
-impl std::error::Error for TargetConflict {}
-
-/// Write a file through a same-directory temporary file.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, |file| file.write_all(bytes))
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temporary {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
-/// Render a file through a same-directory temporary file.
-///
-/// The final rename follows the platform's replacement semantics. The helper
-/// never removes the destination first, so a failed replacement keeps it.
-pub(crate) fn write_atomic_with<F>(path: &Path, write: F) -> io::Result<()>
-where
-    F: FnOnce(&mut File) -> io::Result<()>,
-{
-    let (temporary_path, mut temporary) = create_temporary(path)?;
-    let result = write_temporary(&mut temporary, write);
-    drop(temporary);
-    if let Err(error) = result {
-        remove_temporary(&temporary_path);
-        return Err(error);
+struct Checked<W> {
+    writer: W,
+    deadline: Option<Instant>,
+}
+
+impl<W: Write> Write for Checked<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.writer.write(&bytes[..bytes.len().min(IO_CHUNK)])
     }
-    if let Err(error) = rename_replacing(&temporary_path, path) {
-        remove_temporary(&temporary_path);
-        return Err(error);
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
-    Ok(())
+}
+
+/// A deadline can stop the next chunk, but cannot interrupt a blocked system call.
+pub(crate) fn write_checked(
+    writer: impl Write,
+    deadline: Option<Instant>,
+    render: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::new(Checked { writer, deadline });
+    render(&mut out)?;
+    out.flush()
 }
 
 fn check_limits(bytes: &[u8], limits: &ReadLimits) -> Result<(), ReadError> {
@@ -218,7 +240,7 @@ fn check_size(length: usize, limits: &ReadLimits) -> Result<(), ReadError> {
 }
 
 fn read_size(length: usize, limits: &ReadLimits) -> usize {
-    let mut size = READ_CHUNK;
+    let mut size = IO_CHUNK;
     if let Some(limit) = limits.max_bytes {
         size = size.min(limit.saturating_sub(length).saturating_add(1));
     }
@@ -234,11 +256,15 @@ fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limits: &ReadLimits) -> Resul
         .checked_add(chunk.len())
         .ok_or(ReadError::MemoryLimitExceeded)?;
     check_size(length, limits)?;
-    bytes
-        .try_reserve_exact(chunk.len())
-        .map_err(|_| ReadError::MemoryLimitExceeded)?;
-    if bytes.capacity() > limits.memory.unwrap_or(usize::MAX) {
-        return Err(ReadError::MemoryLimitExceeded);
+    if length > bytes.capacity() {
+        let limit = limits.memory.unwrap_or(usize::MAX);
+        let next = bytes.capacity().saturating_mul(2).max(length).min(limit);
+        bytes
+            .try_reserve_exact(next - bytes.len())
+            .map_err(|_| ReadError::MemoryLimitExceeded)?;
+        if bytes.capacity() > limit {
+            return Err(ReadError::MemoryLimitExceeded);
+        }
     }
     bytes.extend_from_slice(chunk);
     Ok(())
@@ -249,7 +275,7 @@ fn reject_metadata_size(file: &File, limits: &ReadLimits) -> Result<(), ReadErro
     check_size(length, limits)
 }
 
-fn same_target(first: &Path, second: &Path) -> bool {
+pub(crate) fn same_target(first: &Path, second: &Path) -> bool {
     let first_lexical = lexical_path(first);
     let second_lexical = lexical_path(second);
     if first_lexical == second_lexical {
@@ -365,14 +391,7 @@ fn create_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
             .create_new(true)
             .open(&temporary_path);
         match result {
-            Ok(file) => match copy_permissions(path, &file) {
-                Ok(()) => return Ok((temporary_path, file)),
-                Err(error) => {
-                    drop(file);
-                    remove_temporary(&temporary_path);
-                    return Err(error);
-                }
-            },
+            Ok(file) => return Ok((temporary_path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -383,26 +402,19 @@ fn create_temporary(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-fn copy_permissions(path: &Path, temporary: &File) -> io::Result<()> {
-    let Ok(metadata) = fs::metadata(path) else {
-        return Ok(());
-    };
-    temporary.set_permissions(metadata.permissions())
-}
-
-fn write_temporary<F>(temporary: &mut File, write: F) -> io::Result<()>
-where
-    F: FnOnce(&mut File) -> io::Result<()>,
-{
-    write(temporary)?;
-    temporary.flush()?;
-    temporary.sync_all()
-}
-
-fn remove_temporary(path: &Path) {
-    let _ = fs::remove_file(path);
-}
-
-fn rename_replacing(temporary: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(temporary, destination)
+fn output_permissions(path: &Path) -> io::Result<Option<fs::Permissions>> {
+    match fs::symlink_metadata(path) {
+        // A read-only temporary file on Windows also resists cleanup.
+        Ok(metadata) if metadata.is_file() && metadata.permissions().readonly() => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.permissions())),
+        Ok(metadata) if metadata.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the output path is not a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }

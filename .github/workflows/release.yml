@@ -19,19 +19,19 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Check release versions
         id: version
         run: |
-          TAG=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          TAG=$(python scripts/check-version.py)
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            test "$GITHUB_REF_NAME" = "v$TAG"
+            test "$GITHUB_REF_NAME" = "$TAG"
+            grep -E '^## [0-9]+[.][0-9]+[.][0-9]+ [(][0-9]{4}-[0-9]{2}-[0-9]{2}[)]$' CHANGELOG.md |
+              grep -F "## ${TAG#v} ("
           fi
-          grep -q "^version = \"$TAG\"$" Cargo.toml || { echo "Cargo.toml does not declare version $TAG"; exit 1; }
-          grep -q "^version = \"$TAG\"$" crates/sylvester-cli/Cargo.toml || { echo "sylvester-cli does not declare version $TAG"; exit 1; }
-          grep -q "^version = \"$TAG\"$" crates/sylvester-py/Cargo.toml || { echo "sylvester-py does not declare version $TAG"; exit 1; }
-          grep -q "^version = \"$TAG\"$" crates/sylvester-py/pyproject.toml || { echo "pyproject.toml does not declare version $TAG"; exit 1; }
-          grep -Fqx "version: $TAG" CITATION.cff || { echo "CITATION.cff does not declare version $TAG"; exit 1; }
-          echo "tag=v$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   preflight:
     needs: check-version
@@ -55,18 +55,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Test the workspace at the tag
         run: cargo +1.92.0 test --workspace --locked
-      - name: Package and test the extracted library
+      - name: Package both crates and test the extracted library
         env:
           CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+          RELEASE_TAG: ${{ needs.check-version.outputs.tag }}
         run: |
-          cargo +1.92.0 package -p sylvester --locked
+          cargo +1.92.0 package -p sylvester -p sylvester-cli --locked
+          VERSION="${RELEASE_TAG#v}"
           PKG_DIR=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")/pkg
           mkdir -p "$PKG_DIR"
-          tar xzf target/package/sylvester-*.crate -C "$PKG_DIR"
-          cd "$PKG_DIR"/sylvester-*
+          tar xzf "target/package/sylvester-$VERSION.crate" -C "$PKG_DIR"
+          cd "$PKG_DIR/sylvester-$VERSION"
           cargo +1.92.0 test --locked
   python-wheels:
     needs: check-version
+    env:
+      RELEASE_TAG: ${{ needs.check-version.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +84,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             python-version: "3.10"
-          - os: macos-14
+          - os: macos-26
             target: aarch64-apple-darwin
             python-version: "3.10"
           - os: windows-2025
@@ -104,7 +108,7 @@ jobs:
       - run: python -m pip install "maturin>=1.12,<2"
       - name: Configure remapped Rust paths
         run: python scripts/release-paths.py github-env >> "$GITHUB_ENV"
-      - run: maturin build --release --strip --locked --out dist
+      - run: maturin build --release --strip --locked --target "${{ matrix.target }}" --out dist
         working-directory: crates/sylvester-py
       - name: Scan the wheel for build home paths
         working-directory: crates/sylvester-py
@@ -115,22 +119,11 @@ jobs:
           TEMP_DIR=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")
           WHEEL_DIR="$TEMP_DIR/wheel-smoke"
           python -m venv "$WHEEL_DIR/venv"
-          VENV_BIN=$(python -c 'import os; print("Scripts" if os.name == "nt" else "bin")')
-          VENV_EXE=python
-          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_EXE=python.exe; fi
-          VENV_PY="$WHEEL_DIR/venv/$VENV_BIN/$VENV_EXE"
+          VENV_PY="$WHEEL_DIR/venv/bin/python"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then VENV_PY="$WHEEL_DIR/venv/Scripts/python.exe"; fi
           "$VENV_PY" -m pip install --no-index --no-deps dist/*.whl
           cd "$TEMP_DIR"
-          "$VENV_PY" - <<'PY'
-          from importlib import metadata
-
-          import sylvester
-
-          assert metadata.version("sylvester") == sylvester.__version__
-          ring = sylvester.PolynomialRing.prime_field(32003, ["x"])
-          basis = ring.ideal([ring.parse("x^2 + 1")]).groebner_basis()
-          assert str(basis[0]) == "x^2 + 1"
-          PY
+          "$VENV_PY" -I "$GITHUB_WORKSPACE/scripts/check-install.py"
       - uses: actions/upload-artifact@v4
         with:
           name: python-wheel-${{ matrix.target }}
@@ -139,6 +132,8 @@ jobs:
 
   python-sdist:
     needs: check-version
+    env:
+      RELEASE_TAG: ${{ needs.check-version.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -157,16 +152,7 @@ jobs:
           python -m venv "$SDIST_DIR/venv"
           "$SDIST_DIR/venv/bin/python" -m pip install dist/*.tar.gz
           cd "$RUNNER_TEMP"
-          "$SDIST_DIR/venv/bin/python" - <<'PY'
-          from importlib import metadata
-
-          import sylvester
-
-          assert metadata.version("sylvester") == sylvester.__version__
-          ring = sylvester.PolynomialRing.prime_field(32003, ["x"])
-          basis = ring.ideal([ring.parse("x^2 + 1")]).groebner_basis()
-          assert str(basis[0]) == "x^2 + 1"
-          PY
+          "$SDIST_DIR/venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/check-install.py"
       - uses: actions/upload-artifact@v4
         with:
           name: python-sdist
@@ -187,7 +173,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-14
+          - os: macos-26
             target: aarch64-apple-darwin
           - os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -211,46 +197,32 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: cargo +1.92.0 build --release --locked -p sylvester-cli --target "$TARGET"
-      - name: Scan the CLI for build home paths
+      - name: Package and test the standalone CLI
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          if [[ "$TARGET" == *-pc-windows-* ]]; then
-            python scripts/release-paths.py check-binary "target/$TARGET/release/sylv.exe"
+          temp=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")
+          out="$temp/release-artifacts"
+          stem="sylv-$RELEASE_TAG-$TARGET"
+          binary=sylv
+          if [[ "$TARGET" == *-windows-* ]]; then binary=sylv.exe; fi
+          built="target/$TARGET/release/$binary"
+          python scripts/release-paths.py check-binary "$built"
+          bash scripts/package-cli.sh "$RELEASE_TAG" "$TARGET" "$out"
+          unpack=$(mktemp -d "$temp/cli-smoke.XXXXXX")
+          if [[ "$TARGET" == *-windows-* ]]; then
+            (cd "$unpack" && 7z x "$out/$stem.zip" >/dev/null)
           else
-            python scripts/release-paths.py check-binary "target/$TARGET/release/sylv"
+            tar xzf "$out/$stem.tar.gz" -C "$unpack"
           fi
-      - name: Test the standalone CLI
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          if [[ "$TARGET" == *-pc-windows-* ]]; then
-            "target/$TARGET/release/sylv.exe" --help >/dev/null
-          else
-            "target/$TARGET/release/sylv" --help >/dev/null
-          fi
-      - name: Create the standalone archive
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          RELEASE_DIR=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")/release-artifacts
-          bash scripts/package-cli.sh "$RELEASE_TAG" "$TARGET" "$RELEASE_DIR"
-      - name: Check the archive
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          RELEASE_DIR=$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")/release-artifacts
-          if [[ "$TARGET" == *-pc-windows-* ]]; then
-            ARCHIVE="$RELEASE_DIR/sylv-$RELEASE_TAG-$TARGET.zip"
-          else
-            ARCHIVE="$RELEASE_DIR/sylv-$RELEASE_TAG-$TARGET.tar.gz"
-          fi
-          test -f "$ARCHIVE"
-          if [[ "$TARGET" == *-pc-windows-* ]]; then
-            7z t "$ARCHIVE" >/dev/null
-          else
-            tar tzf "$ARCHIVE" >/dev/null
-          fi
+          cli="$unpack/$stem/$binary"
+          cmp "$built" "$cli"
+          "$cli" --help >/dev/null
+          version=$("$cli" --version | tr -d '\r')
+          test "$version" = "sylv ${RELEASE_TAG#v}"
+          printf 'x,y\n5\nx+y-3,x*y-2\n' | "$cli" gb --in-format ms --out-format json |
+            "$cli" points --json |
+            python -c 'import json, sys; assert json.load(sys.stdin)["points"] == [[1, 2], [2, 1]]'
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
@@ -268,22 +240,24 @@ jobs:
       - name: Publish the library and CLI unless the version exists
         run: |
           V="${GITHUB_REF_NAME#v}"
-          if curl -sf -A "sylvester-release-ci" "https://crates.io/api/v1/crates/sylvester/$V" > /dev/null; then
-            echo "sylvester $V already published; skipping"
-          else
-            cargo +1.92.0 publish -p sylvester --locked
-          fi
-          for attempt in $(seq 1 30); do
-            curl -sf -A "sylvester-release-ci" "https://crates.io/api/v1/crates/sylvester/$V" > /dev/null && break
-            echo "waiting for crates.io index attempt $attempt of 30"
-            sleep 10
+          for crate in sylvester sylvester-cli; do
+            status=$(curl -sS --retry 4 -A "sylvester-release-ci" -o /dev/null \
+              -w '%{http_code}' "https://crates.io/api/v1/crates/$crate/$V")
+            case "$status" in
+              200) echo "$crate $V already published" ;;
+              404) cargo +1.92.0 publish -p "$crate" --locked ;;
+              *) echo "crates.io returned HTTP $status for $crate $V" >&2; exit 1 ;;
+            esac
+            # Cargo resolves the CLI dependency through the sparse index.
+            for attempt in $(seq 1 30); do
+              if curl -fsS --retry 2 "https://index.crates.io/sy/lv/$crate" |
+                jq -se --arg v "$V" 'any(.[]; .vers == $v and (.yanked | not))' > /dev/null; then
+                break
+              fi
+              if [[ "$attempt" == 30 ]]; then echo "$crate $V missing from index" >&2; exit 1; fi
+              sleep 10
+            done
           done
-          curl -sf -A "sylvester-release-ci" "https://crates.io/api/v1/crates/sylvester/$V" > /dev/null
-          if curl -sf -A "sylvester-release-ci" "https://crates.io/api/v1/crates/sylvester-cli/$V" > /dev/null; then
-            echo "sylvester-cli $V already published; skipping"
-          else
-            cargo +1.92.0 publish -p sylvester-cli --locked
-          fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
@@ -294,8 +268,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92.0
       - uses: actions/download-artifact@v4
         with:
           pattern: python-*
@@ -306,12 +278,18 @@ jobs:
           pattern: cli-*
           path: target/release-artifacts
           merge-multiple: true
-      - name: Build crate archives and checksums
+      - name: Verify published crate archives and generate checksums
         run: |
-          cargo +1.92.0 package -p sylvester --locked
-          cargo +1.92.0 package -p sylvester-cli --locked
-          cp target/package/*.crate target/release-artifacts/
           cd target/release-artifacts
+          V="${GITHUB_REF_NAME#v}"
+          for crate in sylvester sylvester-cli; do
+            file="$crate-$V.crate"
+            curl -fsS --retry 5 --retry-all-errors "https://static.crates.io/crates/$crate/$file" -o "$file"
+            expected=$(curl -fsS --retry 4 "https://index.crates.io/sy/lv/$crate" |
+              jq -er --arg v "$V" 'select(.vers == $v) | .cksum')
+            echo "$expected  $file" | sha256sum -c -
+            test "$(tar xOf "$file" "$crate-$V/.cargo_vcs_info.json" | jq -r .git.sha1)" = "$GITHUB_SHA"
+          done
           sha256sum -- * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:

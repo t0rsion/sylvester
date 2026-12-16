@@ -67,7 +67,7 @@ impl Sequence {
         limits: &ComputeLimits,
     ) -> Result<Option<Prime>, RunError> {
         while self.accepted.len() <= index {
-            let Some(candidate) = self.search(limits)? else {
+            let Some(candidate) = self.next_prime(limits)? else {
                 return Ok(None);
             };
             if accept(candidate) {
@@ -85,12 +85,12 @@ impl Sequence {
     /// The bytes the held primes cost.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.accepted
-            .len()
+            .capacity()
             .saturating_mul(std::mem::size_of::<Prime>())
     }
 
     /// The next prime below the last one the search returned.
-    fn search(&mut self, limits: &ComputeLimits) -> Result<Option<u64>, RunError> {
+    pub(crate) fn next_prime(&mut self, limits: &ComputeLimits) -> Result<Option<u64>, RunError> {
         let mut step = 0usize;
         while self.next >= 3 {
             if let Some(stop) = limits.stop_every(step) {

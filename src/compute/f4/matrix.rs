@@ -7,27 +7,16 @@
 //! a monomial permutes nothing and scales nothing, so the support changes
 //! and the coefficients do not.
 //!
-//! Columns descend under the table order. Design section 3.6 numbers the
-//! pivot columns first and the free columns second, both descending, and
-//! [`super::symbolic::preprocess`] hands over that numbering. [`build`]
-//! merges the two blocks into one descending numbering. The reason is
-//! [`super::field::FieldOps::axpy`], which needs strictly increasing
-//! column indices: a row's column indices ascend in its source's term
-//! order only when the numbering reverses the monomial order over every
-//! column. Under the two-block numbering a row that holds a free monomial
-//! above a pivot monomial has a descent, and repairing it would permute
-//! the coefficients and end the reuse. Both blocks descend, so the merge
-//! is one pass. The counts `npiv` and `nfree`, the unit upper triangular
-//! structure over the pivot columns, and the kernel's increasing column
-//! walk are the same under either numbering.
+//! Columns descend in grevlex order, so the support of each multiple
+//! has increasing column indices in the source's coefficient order.
 
-use core::cmp::Ordering;
+use core::mem::size_of;
 use core::ops::Range;
 
 use super::basis::Basis;
 use super::monomial::{Lanes, MonomialId, MonomialTable};
-use super::symbolic::Symbolic;
-use super::{Deadline, F4Error};
+use super::symbolic::{RawRow, Symbolic};
+use super::{Deadline, F4Error, reserve};
 
 /// The absent row or column index.
 pub(crate) const NO_ROW: u32 = u32::MAX;
@@ -37,9 +26,8 @@ pub(crate) const NO_ROW: u32 = u32::MAX;
 pub(crate) enum CoeffSrc {
     /// The coefficient vector of basis element `source`.
     Basis(u32),
-    /// Slot `slot` of the batch's owned coefficients, written by the
-    /// kernel for a row it computed.
-    Owned(u32),
+    /// The first coefficient in the batch arena for a row the kernel computed.
+    Owned(usize),
 }
 
 /// One row of a batch: a column range, a coefficient source, and a lead.
@@ -50,8 +38,8 @@ pub(crate) enum CoeffSrc {
 /// same order.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowRef {
-    start: u32,
-    len: u32,
+    start: usize,
+    len: usize,
     coeffs: CoeffSrc,
     lead: u32,
     raw: u32,
@@ -60,11 +48,11 @@ pub(crate) struct RowRef {
 impl RowRef {
     /// The range of [`Batch::support`] that holds this row's columns.
     pub(crate) fn cols(&self) -> Range<usize> {
-        self.start as usize..(self.start + self.len) as usize
+        self.start..self.start + self.len
     }
 
     /// The number of nonzero entries.
-    pub(crate) fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
@@ -74,6 +62,7 @@ impl RowRef {
     }
 
     /// Where the coefficients live.
+    #[cfg(test)]
     pub(crate) fn coeffs(&self) -> CoeffSrc {
         self.coeffs
     }
@@ -88,17 +77,9 @@ impl RowRef {
     }
 }
 
-/// One owned coefficient vector, written by the kernel.
-#[derive(Clone, Copy, Debug)]
-struct Owned {
-    vals: u32,
-    shoup: u32,
-    shoup_len: u32,
-}
-
 /// What the reduction kernel reads from the working basis.
 ///
-/// The kernel reads two slices per basis element and never a monomial.
+/// The kernel reads one coefficient slice per basis element.
 pub(crate) trait BasisCoeffs {
     /// The coefficients of basis element `source`, descending by
     /// monomial.
@@ -107,53 +88,18 @@ pub(crate) trait BasisCoeffs {
     /// `coeffs(source)[1..]`. The length is the number of terms, which is
     /// the length of every matrix row built from this element.
     fn coeffs(&self, source: u32) -> &[u32];
-
-    /// The multiply precomputation for [`BasisCoeffs::coeffs`].
-    ///
-    /// [`super::field::FieldOps::precompute`] writes it. It is empty under
-    /// a kernel that needs no precomputation.
-    fn shoup(&self, source: u32) -> &[u64];
-}
-
-/// What [`build`] reads from the working basis.
-///
-/// A row is a basis element and a multiplier, so the builder needs the
-/// element's monomials and the table they live in.
-pub(crate) trait BasisRows<L: Lanes>: BasisCoeffs {
-    /// The monomials of basis element `source`, strictly descending.
-    ///
-    /// The order decides the row's column order, so it must be the order
-    /// of [`BasisCoeffs::coeffs`].
-    fn monomials(&self, source: u32) -> &[MonomialId];
-
-    /// The table the monomials live in.
-    fn table(&self) -> &MonomialTable<L>;
 }
 
 impl<L: Lanes> BasisCoeffs for Basis<L> {
     fn coeffs(&self, source: u32) -> &[u32] {
         &self.poly(source).coeffs
     }
-
-    fn shoup(&self, source: u32) -> &[u64] {
-        &self.poly(source).shoup
-    }
-}
-
-impl<L: Lanes> BasisRows<L> for Basis<L> {
-    fn monomials(&self, source: u32) -> &[MonomialId] {
-        &self.poly(source).monos
-    }
-
-    fn table(&self) -> &MonomialTable<L> {
-        Basis::table(self)
-    }
 }
 
 /// One reduction matrix, with its column numbering and its rows.
 ///
-/// The run holds one value and passes it to [`build`] for every batch, so
-/// the arenas keep their capacity. `pivots` holds the `[A | B]` reducer
+/// [`build`] takes the column and support arenas from symbolic preprocessing.
+/// `pivots` holds the `[A | B]` reducer
 /// rows first, one per pivot column and sorted by leading column, and the
 /// pivots the kernel installs after them. `lower` holds the `[C | D]`
 /// rows still to reduce, in symbolic row order.
@@ -161,13 +107,10 @@ impl<L: Lanes> BasisRows<L> for Basis<L> {
 pub(crate) struct Batch {
     columns: Vec<MonomialId>,
     npiv: u32,
-    nfree: u32,
     support: Vec<u32>,
     pivots: Vec<RowRef>,
     lower: Vec<RowRef>,
     vals: Vec<u32>,
-    shoup: Vec<u64>,
-    owned: Vec<Owned>,
 }
 
 impl Batch {
@@ -175,13 +118,10 @@ impl Batch {
     pub(crate) fn clear(&mut self) {
         self.columns.clear();
         self.npiv = 0;
-        self.nfree = 0;
         self.support.clear();
         self.pivots.clear();
         self.lower.clear();
         self.vals.clear();
-        self.shoup.clear();
-        self.owned.clear();
     }
 
     /// Release every byte the batch's arenas hold above their contents.
@@ -194,8 +134,6 @@ impl Batch {
         self.pivots.shrink_to_fit();
         self.lower.shrink_to_fit();
         self.vals.shrink_to_fit();
-        self.shoup.shrink_to_fit();
-        self.owned.shrink_to_fit();
     }
 
     /// The number of columns.
@@ -210,10 +148,11 @@ impl Batch {
 
     /// The number of columns with no reducer row.
     pub(crate) fn nfree(&self) -> u32 {
-        self.nfree
+        self.ncols() as u32 - self.npiv
     }
 
     /// The column monomials, descending under the table order.
+    #[cfg(test)]
     pub(crate) fn columns(&self) -> &[MonomialId] {
         &self.columns
     }
@@ -247,23 +186,15 @@ impl Batch {
         &self.support[row.cols()]
     }
 
-    /// The coefficients of `row` and their precomputation.
-    ///
-    /// Both are as long as the row, except the precomputation, which is
-    /// empty under a kernel that needs none.
+    /// The coefficients of `row`, in column order.
     pub(crate) fn row_coeffs<'a, B: BasisCoeffs>(
         &'a self,
         row: &RowRef,
         basis: &'a B,
-    ) -> (&'a [u32], &'a [u64]) {
+    ) -> &'a [u32] {
         match row.coeffs {
-            CoeffSrc::Basis(source) => (basis.coeffs(source), basis.shoup(source)),
-            CoeffSrc::Owned(slot) => {
-                let owned = self.owned[slot as usize];
-                let vals = &self.vals[owned.vals as usize..][..row.len as usize];
-                let shoup = &self.shoup[owned.shoup as usize..][..owned.shoup_len as usize];
-                (vals, shoup)
-            }
+            CoeffSrc::Basis(source) => basis.coeffs(source),
+            CoeffSrc::Owned(start) => &self.vals[start..][..row.len],
         }
     }
 
@@ -274,8 +205,6 @@ impl Batch {
             .saturating_add(capacity_bytes::<RowRef>(self.pivots.capacity()))
             .saturating_add(capacity_bytes::<RowRef>(self.lower.capacity()))
             .saturating_add(capacity_bytes::<u32>(self.vals.capacity()))
-            .saturating_add(capacity_bytes::<u64>(self.shoup.capacity()))
-            .saturating_add(capacity_bytes::<Owned>(self.owned.capacity()))
     }
 
     /// Check the structure of the matrix, in debug builds.
@@ -301,11 +230,7 @@ impl Batch {
                 "columns must descend under the table order"
             );
         }
-        assert_eq!(
-            self.npiv as usize + self.nfree as usize,
-            self.columns.len(),
-            "every column is a pivot column or a free column"
-        );
+        assert!(self.npiv as usize <= self.ncols());
         assert_eq!(
             self.npiv as usize,
             self.upper().len(),
@@ -346,56 +271,41 @@ impl Batch {
             return;
         }
         for row in self.pivots.iter().chain(&self.lower) {
-            let (vals, shoup) = self.row_coeffs(row, basis);
+            let vals = self.row_coeffs(row, basis);
             assert_eq!(
                 vals.len(),
-                row.len as usize,
+                row.len,
                 "a row is as long as its coefficient vector"
-            );
-            assert!(
-                shoup.is_empty() || shoup.len() == vals.len(),
-                "the precomputation is stale"
             );
         }
         for row in self.upper() {
-            let (vals, _) = self.row_coeffs(row, basis);
+            let vals = self.row_coeffs(row, basis);
             assert_eq!(vals[0], 1, "a reducer row must be monic");
         }
     }
 
     /// Append one row the kernel computed, and return it.
     ///
-    /// `cols` and `vals` describe the row, ascending by column. `shoup` is
-    /// what the field context precomputed for `vals`. The row's leading
-    /// column is `cols[0]`.
+    /// `cols` and `vals` describe the row in ascending column order.
     pub(super) fn push_owned(
         &mut self,
         cols: &[u32],
         vals: &[u32],
-        shoup: &[u64],
         raw: u32,
     ) -> Result<RowRef, F4Error> {
         debug_assert_eq!(cols.len(), vals.len(), "a row has one column per value");
         debug_assert!(!cols.is_empty(), "an empty row is not a pivot");
         reserve(&mut self.support, cols.len())?;
         reserve(&mut self.vals, vals.len())?;
-        reserve(&mut self.shoup, shoup.len())?;
-        reserve(&mut self.owned, 1)?;
         let row = RowRef {
-            start: self.support.len() as u32,
-            len: cols.len() as u32,
-            coeffs: CoeffSrc::Owned(self.owned.len() as u32),
+            start: self.support.len(),
+            len: cols.len(),
+            coeffs: CoeffSrc::Owned(self.vals.len()),
             lead: cols[0],
             raw,
         };
-        self.owned.push(Owned {
-            vals: self.vals.len() as u32,
-            shoup: self.shoup.len() as u32,
-            shoup_len: shoup.len() as u32,
-        });
         self.support.extend_from_slice(cols);
         self.vals.extend_from_slice(vals);
-        self.shoup.extend_from_slice(shoup);
         Ok(row)
     }
 
@@ -432,13 +342,129 @@ impl Batch {
     }
 }
 
+/// Input rows reference coefficients in the current basis. Only their
+/// column indices and those of the output pivots persist between primes.
+pub(super) struct Layout {
+    words: Vec<u64>,
+    support: Vec<u32>,
+    upper: Vec<RowRef>,
+    lower: Vec<RowRef>,
+    shape: Vec<u32>,
+}
+
+impl Layout {
+    pub(super) fn capture<L: Lanes>(
+        batch: &Batch,
+        table: &MonomialTable<L>,
+        room: usize,
+        clock: &mut Deadline,
+    ) -> Result<Option<Self>, F4Error> {
+        // Owned rows append equally many entries to both arenas.
+        let input = &batch.support[..batch.support.len() - batch.vals.len()];
+        let count = batch.ncols().saturating_mul(table.column_words());
+        let mut pivot_terms = batch.new_pivots().len();
+        for row in batch.new_pivots() {
+            clock.tick()?;
+            pivot_terms = pivot_terms.saturating_add(row.len());
+        }
+        let bytes = capacity_bytes::<u64>(count)
+            .saturating_add(size_of_val(input))
+            .saturating_add(size_of_val(batch.upper()))
+            .saturating_add(size_of_val(batch.lower()))
+            .saturating_add(capacity_bytes::<u32>(pivot_terms));
+        if bytes > room || count == 0 {
+            return Ok(None);
+        }
+        let layout = Self {
+            words: Self::pack(batch, table, count, clock)?,
+            support: copy(input, clock)?,
+            upper: copy(batch.upper(), clock)?,
+            lower: copy(batch.lower(), clock)?,
+            shape: Self::shape(batch, pivot_terms, clock)?,
+        };
+        Ok((layout.bytes() <= room).then_some(layout))
+    }
+
+    fn pack<L: Lanes>(
+        batch: &Batch,
+        table: &MonomialTable<L>,
+        count: usize,
+        clock: &mut Deadline,
+    ) -> Result<Vec<u64>, F4Error> {
+        let mut words = Vec::new();
+        reserve_exact(&mut words, count)?;
+        for &mono in &batch.columns {
+            clock.tick()?;
+            words.extend_from_slice(table.words_of(mono));
+        }
+        Ok(words)
+    }
+
+    fn shape(batch: &Batch, pivot_terms: usize, clock: &mut Deadline) -> Result<Vec<u32>, F4Error> {
+        let mut shape = Vec::new();
+        reserve_exact(&mut shape, pivot_terms)?;
+        for row in batch.new_pivots() {
+            clock.tick()?;
+            shape.push(row.len() as u32);
+            extend(&mut shape, batch.row_columns(row), clock)?;
+        }
+        Ok(shape)
+    }
+
+    pub(super) fn restore<L: Lanes>(
+        &self,
+        batch: &mut Batch,
+        table: &mut MonomialTable<L>,
+        clock: &mut Deadline,
+    ) -> Result<(), F4Error> {
+        clock.check()?;
+        table.clear();
+        batch.clear();
+        let width = table.column_words();
+        reserve(&mut batch.columns, self.words.len() / width)?;
+        for packed in self.words.chunks_exact(width) {
+            clock.tick()?;
+            batch.columns.push(table.intern_column(packed)?);
+        }
+        extend(&mut batch.support, &self.support, clock)?;
+        extend(&mut batch.pivots, &self.upper, clock)?;
+        extend(&mut batch.lower, &self.lower, clock)?;
+        batch.npiv = self.upper.len() as u32;
+        batch.debug_check(table);
+        clock.check()
+    }
+
+    pub(super) fn matches(&self, batch: &Batch, clock: &mut Deadline) -> Result<bool, F4Error> {
+        let mut expected = self.shape.as_slice();
+        for row in batch.new_pivots() {
+            clock.tick()?;
+            let Some((&len, rest)) = expected.split_first() else {
+                return Ok(false);
+            };
+            if len as usize != row.len() || !rest.starts_with(batch.row_columns(row)) {
+                return Ok(false);
+            }
+            expected = &rest[row.len()..];
+        }
+        Ok(expected.is_empty())
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        capacity_bytes::<u64>(self.words.capacity())
+            .saturating_add(capacity_bytes::<u32>(self.support.capacity()))
+            .saturating_add(capacity_bytes::<RowRef>(self.upper.capacity()))
+            .saturating_add(capacity_bytes::<RowRef>(self.lower.capacity()))
+            .saturating_add(capacity_bytes::<u32>(self.shape.capacity()))
+    }
+}
+
 /// Arenas and accumulators that outlive one batch.
 ///
 /// The run holds one value. Every vector is truncated between batches and
 /// never dropped, so the run keeps the allocations it already made.
 #[derive(Default)]
 pub(crate) struct Workspace {
-    /// Maps a symbolic column to the batch column that holds it.
+    /// Maps each monomial ID in the batch table to its column, if any.
     col_map: Vec<u32>,
     /// One `u64` lane per column. Every lane is zero between rows.
     pub(super) acc: Vec<u64>,
@@ -448,14 +474,9 @@ pub(crate) struct Workspace {
     pub(super) cols_out: Vec<u32>,
     /// The coefficients of the row the kernel is writing.
     pub(super) vals_out: Vec<u32>,
-    /// The precomputation for `vals_out`.
-    pub(super) shoup_out: Vec<u64>,
     /// One partly reduced row per row to reduce, written by the parallel
     /// phase of the kernel.
     pub(super) partials: Vec<PartialRow>,
-    /// The bytes the accumulators of the last parallel phase held, one
-    /// per worker (design section 3.9).
-    pub(super) worker_acc_bytes: usize,
 }
 
 /// One row after the parallel phase reduced it against the frozen
@@ -480,9 +501,7 @@ impl Workspace {
         self.pivot_at = Vec::new();
         self.cols_out = Vec::new();
         self.vals_out = Vec::new();
-        self.shoup_out = Vec::new();
         self.partials = Vec::new();
-        self.worker_acc_bytes = 0;
     }
 
     /// The bytes the workspace's allocations hold, counting capacities.
@@ -492,8 +511,6 @@ impl Workspace {
             .saturating_add(capacity_bytes::<u32>(self.pivot_at.capacity()))
             .saturating_add(capacity_bytes::<u32>(self.cols_out.capacity()))
             .saturating_add(capacity_bytes::<u32>(self.vals_out.capacity()))
-            .saturating_add(capacity_bytes::<u64>(self.shoup_out.capacity()))
-            .saturating_add(self.worker_acc_bytes)
             .saturating_add(capacity_bytes::<PartialRow>(self.partials.capacity()))
             .saturating_add(
                 self.partials
@@ -505,130 +522,88 @@ impl Workspace {
     }
 }
 
-/// Number the columns and fill the row arena of one batch.
-///
-/// `sym` is the symbolic preprocessing output and `basis` holds the source
-/// elements. `batch` is cleared first, so the caller keeps one value for
-/// the whole run.
-///
-/// The pass writes one `u32` column index per nonzero and copies no
-/// coefficient. It multiplies every term monomial of every source by the
-/// row's multiplier, which finds the product symbolic preprocessing
-/// already interned.
-pub(crate) fn build<L: Lanes, B: BasisRows<L>>(
-    sym: &mut Symbolic<'_, L>,
+/// Consume the symbolic products and return their source rows for the trace.
+pub(crate) fn build<L: Lanes, B: BasisCoeffs>(
+    sym: Symbolic<'_, L>,
     basis: &B,
     batch: &mut Batch,
     ws: &mut Workspace,
     clock: &mut Deadline,
-) -> Result<(), F4Error> {
+) -> Result<Vec<RawRow>, F4Error> {
     clock.check()?;
     batch.clear();
-    let ncols = sym.columns.len();
-    let npiv = sym.npiv as usize;
-    debug_assert!(npiv <= ncols, "the pivot block is inside the columns");
-    merge_columns(sym, batch, ws)?;
-    rewrite_support(sym, batch, ws, clock)?;
-    build_rows(sym, basis, batch, &ws.col_map, clock)?;
-    batch.pivots.sort_unstable_by_key(|row| row.lead);
-
-    debug_assert_eq!(
-        batch.pivots.len(),
-        npiv,
-        "a pivot column takes exactly one reducer row"
-    );
-    batch.debug_check(sym.table);
-    Ok(())
-}
-
-fn merge_columns<L: Lanes>(
-    sym: &Symbolic<'_, L>,
-    batch: &mut Batch,
-    ws: &mut Workspace,
-) -> Result<(), F4Error> {
-    let ncols = sym.columns.len();
-    let npiv = sym.npiv as usize;
-    reserve(&mut batch.columns, ncols)?;
-    fill(&mut ws.col_map, sym.table.len(), NO_ROW)?;
-    let (mut pivot, mut free) = (0, npiv);
-    while pivot < npiv || free < ncols {
-        let take_pivot = if pivot >= npiv {
-            false
-        } else if free >= ncols {
-            true
-        } else {
-            sym.table.cmp(sym.columns[pivot], sym.columns[free]) == Ordering::Greater
-        };
-        let from = if take_pivot { &mut pivot } else { &mut free };
-        let col = *from;
-        *from += 1;
-        ws.col_map[sym.columns[col].index()] = batch.columns.len() as u32;
-        batch.columns.push(sym.columns[col]);
-    }
+    batch.columns = sym.columns;
     batch.npiv = sym.npiv;
-    batch.nfree = sym.nfree();
-    Ok(())
-}
-
-fn rewrite_support<L: Lanes>(
-    sym: &mut Symbolic<'_, L>,
-    batch: &mut Batch,
-    ws: &Workspace,
-    clock: &mut Deadline,
-) -> Result<(), F4Error> {
-    batch.support = core::mem::take(&mut sym.row_monos);
-    for slot in batch.support.iter_mut() {
+    batch.support = sym.row_monos;
+    fill(&mut ws.col_map, sym.table.len(), NO_ROW)?;
+    for (col, m) in batch.columns.iter().enumerate() {
+        ws.col_map[m.index()] = col as u32;
+    }
+    for slot in &mut batch.support {
         clock.tick()?;
         *slot = ws.col_map[*slot as usize];
-        debug_assert_ne!(
-            *slot, NO_ROW,
-            "symbolic preprocessing interns every term of every row"
-        );
+        debug_assert_ne!(*slot, NO_ROW, "each term has a column");
     }
-    Ok(())
+    build_rows(&sym.rows, basis, batch, &ws.col_map, clock)?;
+    batch.debug_check(sym.table);
+    Ok(sym.rows)
 }
 
-fn build_rows<L: Lanes, B: BasisRows<L>>(
-    sym: &Symbolic<'_, L>,
+fn build_rows<B: BasisCoeffs>(
+    rows: &[RawRow],
     basis: &B,
     batch: &mut Batch,
     col_map: &[u32],
     clock: &mut Deadline,
 ) -> Result<(), F4Error> {
-    let npiv = sym.npiv as usize;
+    let npiv = batch.npiv as usize;
     reserve(&mut batch.pivots, npiv)?;
-    reserve(&mut batch.lower, sym.rows.len().saturating_sub(npiv))?;
-    for r in 0..sym.rows.len() {
+    reserve(&mut batch.lower, rows.len() - npiv)?;
+    let mut start = 0;
+    for (r, raw) in rows.iter().enumerate() {
         clock.tick()?;
-        let raw = sym.rows[r];
-        let terms = basis.monomials(raw.source).len();
-        let start = sym.row_start[r];
-        let lead = batch.support[start as usize];
-        debug_assert_eq!(
-            lead,
-            col_map[sym.columns[raw.lead_col as usize].index()],
-            "a row leads in the column symbolic preprocessing named"
-        );
+        let terms = basis.coeffs(raw.source).len();
+        let lead = batch.support[start];
+        debug_assert_eq!(lead, col_map[raw.lead.index()]);
         let row = RowRef {
             start,
-            len: terms as u32,
+            len: terms,
             coeffs: CoeffSrc::Basis(raw.source),
             lead,
             raw: r as u32,
         };
-        if sym.is_pivot_row(r as u32) {
+        if raw.pivot {
             batch.pivots.push(row);
         } else {
             batch.lower.push(row);
         }
+        start += terms;
     }
+    debug_assert_eq!(start, batch.support.len());
+    debug_assert_eq!(batch.pivots.len(), npiv);
+    batch.pivots.sort_unstable_by_key(|row| row.lead);
     Ok(())
 }
 
-/// Grow `v` by `extra` elements, or report the memory limit.
-pub(super) fn reserve<T>(v: &mut Vec<T>, extra: usize) -> Result<(), F4Error> {
-    v.try_reserve(extra)
+pub(super) fn reserve_exact<T>(v: &mut Vec<T>, extra: usize) -> Result<(), F4Error> {
+    v.try_reserve_exact(extra)
         .map_err(|_| F4Error::MemoryLimitExceeded)
+}
+
+pub(super) fn copy<T: Copy>(source: &[T], clock: &mut Deadline) -> Result<Vec<T>, F4Error> {
+    let mut out = Vec::new();
+    reserve_exact(&mut out, source.len())?;
+    extend(&mut out, source, clock)?;
+    Ok(out)
+}
+
+fn extend<T: Copy>(out: &mut Vec<T>, source: &[T], clock: &mut Deadline) -> Result<(), F4Error> {
+    reserve(out, source.len())?;
+    for chunk in source.chunks(1024) {
+        clock.tick()?;
+        out.extend_from_slice(chunk);
+    }
+    Ok(())
 }
 
 /// Replace `v` with `len` copies of `value`, keeping the allocation.
@@ -649,9 +624,7 @@ pub(super) mod fixture {
     //! Hand built batches, for the tests of this module and the kernel.
 
     use super::*;
-    use crate::compute::f4::field::FieldOps;
     use crate::compute::f4::monomial::Lanes8;
-    use crate::compute::f4::symbolic::{NO_COLUMN, RawRow};
 
     /// One row, by batch column, ascending. `cols[0]` is the lead.
     #[derive(Clone, Debug)]
@@ -677,122 +650,61 @@ pub(super) mod fixture {
 
     /// The basis behind a case: one element per row, multiplier 1.
     pub(crate) struct Sources {
-        monos: Vec<Vec<MonomialId>>,
         coeffs: Vec<Vec<u32>>,
-        shoup: Vec<Vec<u64>>,
-        table: MonomialTable<Lanes8>,
     }
 
     impl BasisCoeffs for Sources {
         fn coeffs(&self, source: u32) -> &[u32] {
             &self.coeffs[source as usize]
         }
-
-        fn shoup(&self, source: u32) -> &[u64] {
-            &self.shoup[source as usize]
-        }
-    }
-
-    impl BasisRows<Lanes8> for Sources {
-        fn monomials(&self, source: u32) -> &[MonomialId] {
-            &self.monos[source as usize]
-        }
-
-        fn table(&self) -> &MonomialTable<Lanes8> {
-            &self.table
-        }
     }
 
     /// A case, ready to build.
     pub(crate) struct Fixture {
-        sym_table: MonomialTable<Lanes8>,
+        pub(super) sym_table: MonomialTable<Lanes8>,
         sources: Sources,
         rows: Vec<RawRow>,
         columns: Vec<MonomialId>,
         npiv: u32,
-        col_of: Vec<u32>,
-        pivot_row_of: Vec<u32>,
         row_monos: Vec<u32>,
-        row_start: Vec<u32>,
     }
 
     impl Fixture {
         /// The symbolic output and the basis, borrowed together.
         pub(crate) fn split(&mut self) -> (Symbolic<'_, Lanes8>, &Sources) {
             let sym = Symbolic {
-                table: &mut self.sym_table,
+                table: &self.sym_table,
                 rows: self.rows.clone(),
                 columns: self.columns.clone(),
                 npiv: self.npiv,
-                col_of: self.col_of.clone(),
-                pivot_row_of: self.pivot_row_of.clone(),
                 row_monos: self.row_monos.clone(),
-                row_start: self.row_start.clone(),
             };
             (sym, &self.sources)
         }
     }
 
-    /// Turn a case into a fixture, with the columns in the two blocks
-    /// symbolic preprocessing hands over.
-    pub(crate) fn fixture<F: FieldOps<Coeff = u32>>(case: &Case, field: &F) -> Fixture {
+    /// Turn a case into a fixture with columns in descending order.
+    pub(crate) fn fixture(case: &Case) -> Fixture {
         let ncols = case.ncols;
         let mono = |c: u32| [(ncols - 1 - c as usize) as u32];
-        let mut basis_table = MonomialTable::<Lanes8>::new(1);
         let mut sym_table = MonomialTable::<Lanes8>::new(1);
 
-        let mut order = case.pivot_cols.clone();
-        order.extend((0..ncols as u32).filter(|c| !case.pivot_cols.contains(c)));
-        let columns: Vec<MonomialId> = order
-            .iter()
-            .map(|&c| sym_table.intern(&mono(c)).unwrap())
+        let columns: Vec<_> = (0..ncols as u32)
+            .map(|c| sym_table.intern(&mono(c)).unwrap())
             .collect();
-        let mut col_of = vec![NO_COLUMN; sym_table.len()];
-        for (col, id) in columns.iter().enumerate() {
-            col_of[id.index()] = col as u32;
-        }
-        let column_of = |c: u32| order.iter().position(|&o| o == c).unwrap() as u32;
-
-        let mut sources = Sources {
-            monos: Vec::new(),
-            coeffs: Vec::new(),
-            shoup: Vec::new(),
-            table: MonomialTable::<Lanes8>::new(1),
-        };
+        let mut sources = Sources { coeffs: Vec::new() };
         let mut rows = Vec::new();
         let mut row_monos = Vec::new();
-        let mut row_start = Vec::new();
-        let mut pivot_row_of = vec![u32::MAX; case.pivot_cols.len()];
         for (r, row) in case.upper.iter().chain(&case.lower).enumerate() {
-            let lead_col = column_of(row.cols[0]);
             rows.push(RawRow {
                 source: r as u32,
                 mult: MonomialId::ONE,
-                lead_col,
+                lead: columns[row.cols[0] as usize],
+                pivot: r < case.upper.len(),
             });
-            if r < case.upper.len() {
-                pivot_row_of[lead_col as usize] = r as u32;
-            }
-            sources.monos.push(
-                row.cols
-                    .iter()
-                    .map(|&c| basis_table.intern(&mono(c)).unwrap())
-                    .collect(),
-            );
-            // Every multiplier is 1, so a row's products are its own
-            // column monomials in the symbolic table.
-            row_start.push(row_monos.len() as u32);
-            row_monos.extend(
-                row.cols
-                    .iter()
-                    .map(|&c| sym_table.intern(&mono(c)).unwrap().index() as u32),
-            );
-            let mut shoup = Vec::new();
-            field.precompute(&row.vals, &mut shoup);
+            row_monos.extend(row.cols.iter().map(|&c| columns[c as usize].index() as u32));
             sources.coeffs.push(row.vals.clone());
-            sources.shoup.push(shoup);
         }
-        sources.table = basis_table;
 
         Fixture {
             sym_table,
@@ -800,10 +712,7 @@ pub(super) mod fixture {
             rows,
             columns,
             npiv: case.pivot_cols.len() as u32,
-            col_of,
-            pivot_row_of,
             row_monos,
-            row_start,
         }
     }
 }
@@ -812,7 +721,6 @@ pub(super) mod fixture {
 mod tests {
     use super::fixture::{Case, Row, fixture};
     use super::*;
-    use crate::compute::f4::field::Small31;
 
     const P: u32 = 101;
 
@@ -838,24 +746,20 @@ mod tests {
     #[test]
     fn columns_descend_and_row_supports_ascend() {
         let case = case(5, &[0, 2], &[&[0, 1, 4], &[2, 3]], &[]);
-        let mut fixture = fixture(&case, &Small31::new(P));
-        let (mut sym, sources) = fixture.split();
+        let mut fixture = fixture(&case);
+        let (sym, sources) = fixture.split();
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
 
         assert_eq!(batch.ncols(), 5);
         assert_eq!(batch.npiv(), 2);
         assert_eq!(batch.nfree(), 3);
         for pair in batch.columns().windows(2) {
-            assert_eq!(sym.table.cmp(pair[0], pair[1]), Ordering::Greater);
+            assert_eq!(
+                fixture.sym_table.cmp(pair[0], pair[1]),
+                core::cmp::Ordering::Greater
+            );
         }
         assert_eq!(batch.row_columns(&batch.upper()[0]), [0, 1, 4]);
         assert_eq!(batch.row_columns(&batch.upper()[1]), [2, 3]);
@@ -867,18 +771,11 @@ mod tests {
         // Three rows lead in column 1. Symbolic preprocessing names the
         // first as the reducer row, and the other two are rows to reduce.
         let case = case(4, &[1], &[&[1, 2]], &[&[1, 3], &[1, 2, 3]]);
-        let mut fixture = fixture(&case, &Small31::new(P));
-        let (mut sym, sources) = fixture.split();
+        let mut fixture = fixture(&case);
+        let (sym, sources) = fixture.split();
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
 
         assert_eq!(batch.npiv(), 1);
         assert_eq!(batch.upper()[0].coeffs(), CoeffSrc::Basis(0));
@@ -889,35 +786,21 @@ mod tests {
     }
 
     #[test]
-    fn a_second_build_keeps_the_arenas() {
+    fn repeating_a_build_keeps_the_same_capacity() {
         let case = case(6, &[0, 1], &[&[0, 2, 5], &[1, 3, 4]], &[]);
-        let mut fixture = fixture(&case, &Small31::new(P));
+        let mut fixture = fixture(&case);
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
         {
-            let (mut sym, sources) = fixture.split();
-            build(
-                &mut sym,
-                sources,
-                &mut batch,
-                &mut ws,
-                &mut Deadline::none(),
-            )
-            .unwrap();
+            let (sym, sources) = fixture.split();
+            build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
         }
         let support = batch.support.capacity();
         let bytes = batch.bytes();
         assert!(support >= 6 && bytes > 0);
 
-        let (mut sym, sources) = fixture.split();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        let (sym, sources) = fixture.split();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
         assert_eq!(batch.support.capacity(), support);
         assert_eq!(batch.bytes(), bytes);
         assert_eq!(batch.support.len(), 6);
@@ -931,10 +814,10 @@ mod tests {
         let mut case = case(3, &[2], &[&[2, 0]], &[]);
         // Undo the ascending order the case builder keeps.
         case.upper[0].cols = vec![2, 0];
-        let mut fixture = fixture(&case, &Small31::new(P));
-        let (mut sym, sources) = fixture.split();
+        let mut fixture = fixture(&case);
+        let (sym, sources) = fixture.split();
         build(
-            &mut sym,
+            sym,
             sources,
             &mut Batch::default(),
             &mut Workspace::default(),
@@ -948,11 +831,11 @@ mod tests {
     #[should_panic(expected = "two reducer rows share a pivot column")]
     fn two_reducer_rows_in_one_column_are_caught() {
         let case = case(4, &[0, 1], &[&[0, 2], &[1, 3]], &[]);
-        let mut fixture = fixture(&case, &Small31::new(P));
-        let (mut sym, sources) = fixture.split();
+        let mut fixture = fixture(&case);
+        let (sym, sources) = fixture.split();
         let mut batch = Batch::default();
         build(
-            &mut sym,
+            sym,
             sources,
             &mut batch,
             &mut Workspace::default(),
@@ -960,7 +843,7 @@ mod tests {
         )
         .unwrap();
         batch.pivots[1].lead = batch.pivots[0].lead;
-        batch.debug_check(sym.table);
+        batch.debug_check(&fixture.sym_table);
     }
 
     #[test]
@@ -969,11 +852,11 @@ mod tests {
     fn a_reducer_row_that_is_not_monic_is_caught() {
         let mut case = case(3, &[0], &[&[0, 1]], &[]);
         case.upper[0].vals[0] = 2;
-        let mut fixture = fixture(&case, &Small31::new(P));
-        let (mut sym, sources) = fixture.split();
+        let mut fixture = fixture(&case);
+        let (sym, sources) = fixture.split();
         let mut batch = Batch::default();
         build(
-            &mut sym,
+            sym,
             sources,
             &mut batch,
             &mut Workspace::default(),

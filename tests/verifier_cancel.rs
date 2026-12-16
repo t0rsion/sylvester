@@ -37,3 +37,24 @@ fn cancellation_outranks_an_unknown_format() {
         );
     }
 }
+
+#[test]
+fn a_v3_certificate_observes_a_stop_flag() {
+    let text = include_str!("inputs/v3/affine.hex");
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bytes: Vec<u8> = digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let flag = Arc::new(AtomicBool::new(false));
+    let limits = Limits {
+        cancellation: Some(Arc::clone(&flag)),
+        ..Limits::default()
+    };
+    assert!(sylvester::verify::verify_rational_with_limits(&bytes, &limits).is_ok());
+    flag.store(true, Ordering::Relaxed);
+    assert_eq!(
+        sylvester::verify::verify_rational_with_limits(&bytes, &limits).unwrap_err(),
+        VerifyError::DeadlineExceeded
+    );
+}

@@ -7,9 +7,8 @@
 //! two, and the ring constructor picks the arm. `docs/rational-design.md`
 //! fixes the base surface and the rule around the GIL.
 //!
-//! Every computation releases the GIL. Python values are converted while the
-//! GIL is held, then immutable Rust values are borrowed or moved into a
-//! joined worker. No borrowed Python value crosses into the released region.
+//! Each computation releases the GIL. The joined worker takes immutable
+//! Rust inputs or a `PyBackedBytes` owner of an immutable bytes payload.
 //!
 //! The calling Python main thread polls pending signals while the worker
 //! runs. Python delivers signals to that thread; calls from other Python
@@ -20,7 +19,6 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,18 +27,22 @@ use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
 use pyo3::exceptions::{PyException, PyIndexError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::GILOnceCell;
-use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PySlice, PyTuple, PyType};
+use pyo3::types::{
+    PyBytes, PyDict, PyIterator, PyList, PySequence, PySlice, PyString, PyTuple, PyType,
+};
 
 use sylvester::verify::{self, VerifyError};
 use sylvester::{
     ArithmeticError, Backend, BasisError, Budget, CancellationToken, CertifiedGroebnerBasis,
-    CertifyError, ClaimedProvenance, Coefficient, ComputeError, ComputeOptions, ComputeReport,
-    EnvelopeDomain, EnvelopeError, EqualityCheckError, Established, ExpressionError,
-    FiniteQuotient, GroebnerBasis, HilbertError, HilbertSeries, Ideal, ModularLift,
-    MultiplicationMatrix, NormalFormError, ParseError, Polynomial, PolynomialRing, PrimeField,
-    QuotientError, RationalEqualityCheck, RationalOptions, RationalStop, Rationals, ResultEnvelope,
-    RingError, UnivariatePolynomial,
+    CertifiedRationalBasis, CertifyError, ClaimedProvenance, Coefficient, ComputeError,
+    ComputeOptions, ComputeReport, EnvelopeDomain, EnvelopeError, EqualityCheck,
+    EqualityCheckError, Established, ExpressionError, FiniteQuotient, GroebnerBasis, HilbertError,
+    HilbertSeries, Ideal, LeanClaim, LeanError, LeanOptions, ModularLift, MultiplicationMatrix,
+    NormalFormError, Parametrization, ParseError, PointError, Polynomial, PolynomialRing,
+    PrimeField, QuotientError, RationalCertifyError, RationalOptions, RationalStop, Rationals,
+    ResultEnvelope, RingError, UnivariatePolynomial,
 };
 
 /// The largest exponent one variable holds, which is what the engines pack.
@@ -64,37 +66,26 @@ const _: () = {
     assert_send_sync::<GroebnerBasis<PrimeField>>();
     assert_send_sync::<GroebnerBasis<Rationals>>();
     assert_send_sync::<CertifiedGroebnerBasis>();
+    assert_send_sync::<CertifiedRationalBasis>();
 };
 
 /// The exception classes of the package, built once at module import.
 ///
-/// Each class carries two bases: [`SylvesterError`], which catches
-/// everything this package raises, and the built-in class the design maps
-/// the error to. Bad input is a `ValueError` and an exhausted budget or a
-/// defect is a `RuntimeError`, so an ordinary `except ValueError` still
-/// works.
+/// Named errors inherit from `SylvesterError` and a built-in exception.
+/// Argument conversion can raise a built-in exception directly.
 struct Exceptions {
     base: Py<PyType>,
     ring: Py<PyType>,
     parse: Py<PyType>,
     basis: Py<PyType>,
+    record: Py<PyType>,
     certificate_invalid: Py<PyType>,
     budget_exhausted: Py<PyType>,
     timeout: Py<PyType>,
     memory_limit: Py<PyType>,
     limit_exceeded: Py<PyType>,
     internal_defect: Py<PyType>,
-}
-
-struct LeafExceptions {
-    ring: Py<PyType>,
-    parse: Py<PyType>,
-    basis: Py<PyType>,
-    certificate_invalid: Py<PyType>,
-    timeout: Py<PyType>,
-    memory_limit: Py<PyType>,
-    limit_exceeded: Py<PyType>,
-    internal_defect: Py<PyType>,
+    inconclusive: Py<PyType>,
 }
 
 static EXCEPTIONS: GILOnceCell<Exceptions> = GILOnceCell::new();
@@ -117,111 +108,158 @@ fn new_exception<'py>(
     Ok(class.downcast_into::<PyType>()?.unbind())
 }
 
+/// Give each named attribute a class-level default of None, so a raise that
+/// does not set it reads None and not an AttributeError.
+fn default_none(py: Python<'_>, class: &Py<PyType>, names: &[&str]) -> PyResult<()> {
+    for name in names {
+        class.bind(py).setattr(*name, py.None())?;
+    }
+    Ok(())
+}
+
 fn build_exceptions(py: Python<'_>) -> PyResult<Exceptions> {
     let exception = py.get_type::<PyException>();
     let runtime_error = py.get_type::<PyRuntimeError>();
+    let value_error = py.get_type::<PyValueError>();
     let base = new_exception(
         py,
         "SylvesterError",
         &[&exception],
-        "The base of every exception this package raises. Its subclasses \
+        "The base of the named Sylvester exceptions. Its subclasses \
          also inherit ValueError for bad input and RuntimeError for an \
          exhausted budget, a structural limit, or a defect.",
     )?;
-    let base_type = base.bind(py).clone();
-    let budget_exhausted = new_exception(
+    let base_type = base.bind(py);
+    let runtime_bases = [base_type, &runtime_error];
+    let (budget_exhausted, timeout, memory_limit) = build_budget_exceptions(py, &runtime_bases)?;
+    let ring = new_exception(
         py,
-        "BudgetExhausted",
-        &[&base_type, &runtime_error],
-        "A computation stopped on its own budget. Nothing about the ideal \
-         follows. Timeout and MemoryLimitExceeded are the two subclasses.",
+        "RingError",
+        &[base_type, &value_error],
+        "A construction through the ring stopped: a modulus that is not \
+         prime, a variable name the parser cannot read, an exponent \
+         count that is not the variable count, or a polynomial of \
+         another ring.",
     )?;
-    let budget_type = budget_exhausted.bind(py).clone();
-    let leaves = build_leaf_exceptions(py, &base_type, &budget_type, &runtime_error)?;
+    let parse = new_exception(
+        py,
+        "ParseError",
+        &[base_type, &value_error],
+        "The text is not a polynomial of the ring. The message names \
+         the byte position and what the parser found there.",
+    )?;
+    let basis = new_exception(
+        py,
+        "BasisError",
+        &[base_type, &value_error],
+        "Basis validation or an ideal inclusion failed. `index` identifies \
+         the input generator or basis element that failed the check. \
+         `left` and `right` identify a failing critical pair.",
+    )?;
+    let record = new_exception(
+        py,
+        "RecordError",
+        &[base_type, &value_error],
+        "The computation record is malformed or lacks the domain or certificate the operation requires.",
+    )?;
+    let certificate_invalid = new_exception(
+        py,
+        "CertificateInvalid",
+        &[base_type, &value_error],
+        "The verifier rejected the certificate or its input or basis \
+         differs from the saved record. The bytes are \
+         untrusted input, so this is a ValueError and says nothing \
+         about the engines. Over Q, `Ideal.certify_basis` raises it \
+         when the verifier rejects the certificate written for the \
+         candidate on a finding that refutes it: the candidate is not \
+         the reduced Gröbner basis of the ideal. A rejection that only \
+         a defect of sylvester explains raises `InternalDefect`.",
+    )?;
+    let (limit_exceeded, internal_defect, inconclusive) =
+        build_report_exceptions(py, &runtime_bases)?;
     Ok(Exceptions {
-        ring: leaves.ring,
-        parse: leaves.parse,
-        basis: leaves.basis,
-        certificate_invalid: leaves.certificate_invalid,
-        timeout: leaves.timeout,
-        memory_limit: leaves.memory_limit,
-        limit_exceeded: leaves.limit_exceeded,
-        internal_defect: leaves.internal_defect,
         base,
         budget_exhausted,
+        ring,
+        parse,
+        basis,
+        record,
+        certificate_invalid,
+        timeout,
+        memory_limit,
+        limit_exceeded,
+        internal_defect,
+        inconclusive,
     })
 }
 
-fn build_leaf_exceptions(
-    py: Python<'_>,
-    base: &Bound<'_, PyType>,
-    budget: &Bound<'_, PyType>,
-    runtime_error: &Bound<'_, PyType>,
-) -> PyResult<LeafExceptions> {
-    let value_error = py.get_type::<PyValueError>();
-    Ok(LeafExceptions {
-        ring: new_exception(
-            py,
-            "RingError",
-            &[base, &value_error],
-            "A construction through the ring stopped: a modulus that is not \
-             prime, a variable name the parser cannot read, an exponent \
-             count that is not the variable count, or a polynomial of \
-             another ring.",
-        )?,
-        parse: new_exception(
-            py,
-            "ParseError",
-            &[base, &value_error],
-            "The text is not a polynomial of the ring. The message names \
-             the byte position and what the parser found there.",
-        )?,
-        basis: new_exception(
-            py,
-            "BasisError",
-            &[base, &value_error],
-            "A supplied list is not a reduced Gröbner basis. `index` names \
-             the element that failed a shape check, and `left` and `right` \
-             the first pair whose S-polynomial has a nonzero remainder.",
-        )?,
-        certificate_invalid: new_exception(
-            py,
-            "CertificateInvalid",
-            &[base, &value_error],
-            "The verifier rejected the certificate bytes. The bytes are \
-             untrusted input, so this is a ValueError and says nothing \
-             about the engines.",
-        )?,
-        timeout: new_exception(
-            py,
-            "Timeout",
-            &[budget],
-            "The deadline passed before the computation finished.",
-        )?,
-        memory_limit: new_exception(
-            py,
-            "MemoryLimitExceeded",
-            &[budget],
-            "The live data of the computation passed the memory limit.",
-        )?,
-        limit_exceeded: new_exception(
-            py,
-            "LimitExceeded",
-            &[base, runtime_error],
-            "The computation reached a structural limit of this release: a \
-             degree or an exponent past the width of one exponent, a full \
-             monomial table, an exhausted prime sequence, or a certificate \
-             cap. `limit` carries the bound where the limit names one.",
-        )?,
-        internal_defect: new_exception(
-            py,
-            "InternalDefect",
-            &[base, runtime_error],
-            "The crate contradicted itself: it wrote a certificate its own \
-             verifier rejected, or the emitter reported a fault. This is a \
-             defect in sylvester, never bad input.",
-        )?,
-    })
+fn build_budget_exceptions<'py>(
+    py: Python<'py>,
+    bases: &[&Bound<'py, PyType>],
+) -> PyResult<(Py<PyType>, Py<PyType>, Py<PyType>)> {
+    let budget_exhausted = new_exception(
+        py,
+        "BudgetExhausted",
+        bases,
+        "A computation stopped on its own budget. Nothing about the ideal \
+         follows. Timeout and MemoryLimitExceeded are the two subclasses.",
+    )?;
+    let budget_type = budget_exhausted.bind(py);
+    let timeout = new_exception(
+        py,
+        "Timeout",
+        &[budget_type],
+        "The deadline passed before the computation finished.",
+    )?;
+    let memory_limit = new_exception(
+        py,
+        "MemoryLimitExceeded",
+        &[budget_type],
+        "The live data of the computation passed the memory limit.",
+    )?;
+    Ok((budget_exhausted, timeout, memory_limit))
+}
+
+fn build_report_exceptions<'py>(
+    py: Python<'py>,
+    bases: &[&Bound<'py, PyType>],
+) -> PyResult<(Py<PyType>, Py<PyType>, Py<PyType>)> {
+    let limit_exceeded = new_exception(
+        py,
+        "LimitExceeded",
+        bases,
+        "The computation reached a degree, exponent, index, monomial table, \
+         prime sequence, point grid, or certificate limit. \
+         `limit` carries the bound where the limit names one. A certificate \
+         cap stop also sets `cap`, the name of the cap. The writer and \
+         the verifier both raise such a stop, so `cap` does not say \
+         which one stopped. `Timeout` and \
+         `MemoryLimitExceeded` report exhaustion. `LimitExceeded` \
+         reports a limit.",
+    )?;
+    let internal_defect = new_exception(
+        py,
+        "InternalDefect",
+        bases,
+        "The crate contradicted itself: it wrote a certificate its own \
+         verifier rejected on a finding that no candidate explains, or \
+         the emitter reported a fault. This is a defect in sylvester, \
+         never bad input.",
+    )?;
+    let inconclusive = new_exception(
+        py,
+        "Inconclusive",
+        bases,
+        "Certification over Q could not confirm the candidate. This is \
+         not a refutation: the basis can be correct. `reason` is \
+         `\"primes\"` when no tried prime confirmed the candidate, and \
+         `primes` lists the primes the call tried. `reason` is \
+         `\"auxiliary\"` when the verifier rejected the auxiliary basis \
+         the call computed for a kind 1 certificate, and `primes` is \
+         empty.",
+    )?;
+    default_none(py, &limit_exceeded, &["limit", "cap"])?;
+    Ok((limit_exceeded, internal_defect, inconclusive))
 }
 
 fn exceptions(py: Python<'_>) -> &Exceptions {
@@ -233,10 +271,7 @@ fn exceptions(py: Python<'_>) -> &Exceptions {
 /// The error as an instance of `class`, or the failure raised while
 /// building it.
 fn raise(py: Python<'_>, class: &Py<PyType>, message: String) -> PyErr {
-    match class.bind(py).call1((message,)) {
-        Ok(value) => PyErr::from_value(value),
-        Err(failure) => failure,
-    }
+    raise_with(py, class, message, |_| Ok(()))
 }
 
 /// The error with its payload attached, so the variant survives the
@@ -247,13 +282,27 @@ fn raise_with(
     message: String,
     attributes: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<()>,
 ) -> PyErr {
-    match class.bind(py).call1((message,)) {
-        Ok(value) => match attributes(&value) {
-            Ok(()) => PyErr::from_value(value),
-            Err(failure) => failure,
-        },
+    let instance = class.bind(py).call1((message,)).and_then(|value| {
+        attributes(&value)?;
+        Ok(value)
+    });
+    match instance {
+        Ok(value) => PyErr::from_value(value),
         Err(failure) => failure,
     }
+}
+
+fn raise_limit(py: Python<'_>, message: String, limit: impl for<'py> IntoPyObject<'py>) -> PyErr {
+    raise_with(py, &exceptions(py).limit_exceeded, message, |value| {
+        value.setattr("limit", limit)
+    })
+}
+
+fn raise_cap(py: Python<'_>, message: String, cap: impl std::fmt::Display, limit: usize) -> PyErr {
+    raise_with(py, &exceptions(py).limit_exceeded, message, |value| {
+        value.setattr("limit", limit)?;
+        value.setattr("cap", cap.to_string())
+    })
 }
 
 fn of_ring(py: Python<'_>, error: RingError) -> PyErr {
@@ -275,16 +324,8 @@ fn of_expression(py: Python<'_>, error: ExpressionError) -> PyErr {
         ExpressionError::Ring(inner) => of_ring(py, inner),
         ExpressionError::Timeout => raise(py, &classes.timeout, message),
         ExpressionError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
-        ExpressionError::ExponentLimit { limit } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
-        ExpressionError::NestingLimit { limit, .. } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        ExpressionError::ExponentLimit { limit } => raise_limit(py, message, limit),
+        ExpressionError::NestingLimit { limit, .. } => raise_limit(py, message, limit),
         ExpressionError::Compute(inner) => of_compute(py, inner),
         ExpressionError::Arithmetic(inner) => operation_error(py, inner),
     }
@@ -297,14 +338,10 @@ fn of_compute(py: Python<'_>, error: ComputeError) -> PyErr {
         ComputeError::Timeout => raise(py, &classes.timeout, message),
         ComputeError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
         ComputeError::DegreeLimit { limit } | ComputeError::ExponentLimit { limit } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
+            raise_limit(py, message, limit)
         }
-        ComputeError::TableFull | ComputeError::PrimesExhausted => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", py.None())
-            })
+        ComputeError::TableFull | ComputeError::IndexLimit | ComputeError::PrimesExhausted => {
+            raise_limit(py, message, None::<usize>)
         }
     }
 }
@@ -314,11 +351,7 @@ fn of_normal_form(py: Python<'_>, error: NormalFormError) -> PyErr {
     let message = error.to_string();
     match error {
         NormalFormError::RingMismatch => raise(py, &classes.ring, message),
-        NormalFormError::ExponentLimit { limit } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        NormalFormError::ExponentLimit { limit } => raise_limit(py, message, limit),
         NormalFormError::Timeout => raise(py, &classes.timeout, message),
         NormalFormError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
     }
@@ -355,11 +388,7 @@ fn of_basis(py: Python<'_>, error: BasisError) -> PyErr {
         BasisError::NotGroebner { left, right } => {
             raise_basis(py, message, None, Some((left, right)))
         }
-        BasisError::ExponentLimit { limit } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        BasisError::ExponentLimit { limit } => raise_limit(py, message, limit),
         BasisError::Timeout => raise(py, &classes.timeout, message),
         BasisError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
     }
@@ -378,11 +407,7 @@ fn of_quotient(py: Python<'_>, error: QuotientError) -> PyErr {
     let message = error.to_string();
     match error {
         QuotientError::RingMismatch => raise(py, &exceptions(py).ring, message),
-        QuotientError::ExponentLimit { limit } => {
-            raise_with(py, &exceptions(py).limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        QuotientError::ExponentLimit { limit } => raise_limit(py, message, limit),
         QuotientError::Timeout => raise(py, &exceptions(py).timeout, message),
         QuotientError::MemoryLimitExceeded => raise(py, &exceptions(py).memory_limit, message),
         QuotientError::NotFinite => PyValueError::new_err(message),
@@ -401,9 +426,19 @@ fn of_envelope(py: Python<'_>, error: EnvelopeError) -> PyErr {
         EnvelopeError::MemoryLimitExceeded => {
             raise(py, &exceptions(py).memory_limit, error.to_string())
         }
-        EnvelopeError::CertificateMismatch | EnvelopeError::Format(_) => {
+        EnvelopeError::Format(_) => raise(py, &exceptions(py).record, error.to_string()),
+        EnvelopeError::CertificateMismatch => {
             raise(py, &exceptions(py).certificate_invalid, error.to_string())
         }
+    }
+}
+
+fn of_points(py: Python<'_>, error: PointError) -> PyErr {
+    let message = error.to_string();
+    match error {
+        PointError::Record(inner) => of_envelope(py, inner),
+        PointError::Rationals | PointError::SolutionMismatch(_) => PyValueError::new_err(message),
+        PointError::GridLimit { limit } => raise_limit(py, message, limit),
     }
 }
 
@@ -418,11 +453,10 @@ fn of_equality(py: Python<'_>, error: EqualityCheckError) -> PyErr {
         EqualityCheckError::ForwardMembership { basis } => {
             raise_basis(py, message, Some(basis), None)
         }
-        EqualityCheckError::ExponentLimit { limit } => {
-            raise_with(py, &exceptions(py).limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
+        EqualityCheckError::IdentityMismatch { .. } => {
+            raise(py, &exceptions(py).internal_defect, message)
         }
+        EqualityCheckError::ExponentLimit { limit } => raise_limit(py, message, limit),
         EqualityCheckError::Timeout => raise(py, &exceptions(py).timeout, message),
         EqualityCheckError::MemoryLimitExceeded => raise(py, &exceptions(py).memory_limit, message),
     }
@@ -434,14 +468,51 @@ fn of_certify(py: Python<'_>, error: CertifyError) -> PyErr {
     match error {
         CertifyError::Engine(inner) | CertifyError::WriterExhausted(inner) => of_compute(py, inner),
         CertifyError::VerifierExhausted(inner) => of_exhausted_verifier(py, inner),
-        CertifyError::CapExceeded { limit, .. } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        CertifyError::CapExceeded { cap, limit } => raise_cap(py, message, cap, limit),
         CertifyError::Emitter(_) | CertifyError::InputMismatch | CertifyError::Rejected(_) => {
             raise(py, &classes.internal_defect, message)
         }
+    }
+}
+
+/// Map a failure of certification over `Q`.
+///
+/// Exhaustion is `Timeout` or `MemoryLimitExceeded`. A limit report is
+/// `LimitExceeded`, including a verifier cap stop. A rejection that refutes
+/// the candidate is `CertificateInvalid`, an unconfirmed candidate is
+/// `Inconclusive` with reason `"primes"`, a rejection of the computed
+/// auxiliary basis is `Inconclusive` with reason `"auxiliary"`, and a
+/// defect of the writer or the prime leg is `InternalDefect`.
+fn of_rational_certify(py: Python<'_>, error: RationalCertifyError) -> PyErr {
+    let classes = exceptions(py);
+    let message = error.to_string();
+    match error {
+        RationalCertifyError::RingMismatch => raise(py, &classes.ring, message),
+        RationalCertifyError::TooManyVariables => raise_limit(py, message, 256),
+        RationalCertifyError::Driver(inner) | RationalCertifyError::Auxiliary(inner) => {
+            of_compute(py, inner)
+        }
+        RationalCertifyError::Inconclusive { primes } => {
+            raise_with(py, &classes.inconclusive, message, |value| {
+                value.setattr("reason", "primes")?;
+                value.setattr("primes", primes)
+            })
+        }
+        RationalCertifyError::AuxiliaryRejected(_) => {
+            raise_with(py, &classes.inconclusive, message, |value| {
+                value.setattr("reason", "auxiliary")?;
+                value.setattr("primes", Vec::<u64>::new())
+            })
+        }
+        RationalCertifyError::PrimeField(inner) => of_certify(py, inner),
+        RationalCertifyError::Rejected(_) => raise(py, &classes.certificate_invalid, message),
+        RationalCertifyError::Defect(_) => raise(py, &classes.internal_defect, message),
+        RationalCertifyError::VerifierExhausted(inner) => of_exhausted_verifier(py, inner),
+        RationalCertifyError::InputMismatch => raise(py, &classes.internal_defect, message),
+        RationalCertifyError::DegreeLimit { limit }
+        | RationalCertifyError::ExponentLimit { limit } => raise_limit(py, message, limit),
+        RationalCertifyError::Timeout => raise(py, &classes.timeout, message),
+        RationalCertifyError::MemoryLimitExceeded => raise(py, &classes.memory_limit, message),
     }
 }
 
@@ -452,11 +523,7 @@ fn of_exhausted_verifier(py: Python<'_>, error: VerifyError) -> PyErr {
     let message = error.to_string();
     match error {
         VerifyError::DeadlineExceeded => raise(py, &classes.timeout, message),
-        VerifyError::CapExceeded { limit, .. } => {
-            raise_with(py, &classes.limit_exceeded, message, |value| {
-                value.setattr("limit", limit)
-            })
-        }
+        VerifyError::CapExceeded { cap, limit } => raise_cap(py, message, cap, limit),
         _ => raise(py, &classes.internal_defect, message),
     }
 }
@@ -501,15 +568,29 @@ fn duration_of(name: &str, seconds: f64) -> PyResult<Duration> {
     })
 }
 
-fn budget_of(timeout: Option<f64>, memory_limit: Option<usize>) -> PyResult<Budget> {
-    let mut budget = Budget::new();
-    if let Some(seconds) = timeout {
-        budget = budget.timeout(duration_of("timeout", seconds)?);
+fn snapshot_deadline(timeout: Option<f64>) -> PyResult<Option<Instant>> {
+    let duration = timeout
+        .map(|seconds| duration_of("timeout", seconds))
+        .transpose()?;
+    Ok(duration.and_then(|t| Instant::now().checked_add(t)))
+}
+
+// The worker inherits time left after copying and the memory occupied by
+// the owned snapshot. Immutable Python bytes are borrowed.
+fn snapshot_budget(
+    budget: Budget,
+    data: Option<&InputBytes>,
+    memory: Option<usize>,
+    deadline: Option<Instant>,
+) -> Budget {
+    let mut budget = budget;
+    if let (Some(limit), Some(InputBytes::Snapshot(snapshot))) = (memory, data) {
+        budget = budget.memory_limit(limit.saturating_sub(snapshot.capacity()));
     }
-    if let Some(bytes) = memory_limit {
-        budget = budget.memory_limit(bytes);
+    if let Some(end) = deadline {
+        budget = budget.timeout(end.saturating_duration_since(Instant::now()));
     }
-    Ok(budget)
+    budget
 }
 
 fn cancellable_budget(
@@ -517,53 +598,48 @@ fn cancellable_budget(
     memory_limit: Option<usize>,
     cancellation: &CancellationToken,
 ) -> PyResult<Budget> {
-    Ok(budget_of(timeout, memory_limit)?.cancellation(cancellation.clone()))
+    let mut budget = Budget::new();
+    if let Some(seconds) = timeout {
+        budget = budget.timeout(duration_of("timeout", seconds)?);
+    }
+    if let Some(bytes) = memory_limit {
+        budget = budget.memory_limit(bytes);
+    }
+    Ok(budget.cancellation(cancellation.clone()))
 }
 
-fn run_with_signals<T, E, F, C>(py: Python<'_>, cancel: C, work: F) -> Result<Result<T, E>, PyErr>
+fn run_with_signals<T, E>(
+    py: Python<'_>,
+    cancellation: &CancellationToken,
+    work: impl FnOnce() -> Result<T, E> + Send,
+) -> PyResult<Result<T, E>>
 where
     T: Send,
     E: Send,
-    F: FnOnce() -> Result<T, E> + Send,
-    C: Fn(),
 {
-    let (sender, receiver) = sync_channel::<Result<Result<T, E>, ()>>(1);
-    let receiver = Arc::new(Mutex::new(receiver));
+    let (sender, mut receiver) = sync_channel(1);
     thread::scope(|scope| {
-        let spawned = thread::Builder::new().spawn_scoped(scope, move || {
-            let result = catch_unwind(AssertUnwindSafe(work));
-            let message = match result {
-                Ok(result) => Ok(result),
-                Err(_) => Err(()),
-            };
-            let _ = sender.send(message);
-        });
-        if let Err(error) = spawned {
-            return Err(PyRuntimeError::new_err(format!(
-                "the worker could not start: {error}"
-            )));
-        }
+        let _worker = thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                let result = catch_unwind(AssertUnwindSafe(work)).map_err(|_| ());
+                let _ = sender.send(result);
+            })
+            .map_err(|error| {
+                PyRuntimeError::new_err(format!("the worker could not start: {error}"))
+            })?;
         loop {
-            let receiver_for_wait = Arc::clone(&receiver);
-            let received = py.allow_threads(move || match receiver_for_wait.lock() {
-                Ok(receiver) => receiver.recv_timeout(Duration::from_millis(20)),
-                Err(_) => Err(RecvTimeoutError::Disconnected),
-            });
+            // Receiver is Send and !Sync. Borrow it mutably across allow_threads.
+            let waiting = &mut receiver;
+            let received =
+                py.allow_threads(move || waiting.recv_timeout(Duration::from_millis(20)));
             match received {
                 Ok(Ok(result)) => return Ok(result),
-                Ok(Err(())) => {
-                    return Err(PyRuntimeError::new_err("the worker panicked"));
-                }
+                Ok(Err(())) => return Err(PyRuntimeError::new_err("the worker panicked")),
                 Err(RecvTimeoutError::Timeout) => {
                     if let Err(signal) = py.check_signals() {
-                        cancel();
-                        let receiver_for_cleanup = Arc::clone(&receiver);
-                        let _ = py.allow_threads(move || {
-                            receiver_for_cleanup
-                                .lock()
-                                .ok()
-                                .and_then(|receiver| receiver.recv().ok())
-                        });
+                        cancellation.cancel();
+                        let receiver = &mut receiver;
+                        let _ = py.allow_threads(move || receiver.recv());
                         return Err(signal);
                     }
                 }
@@ -589,8 +665,7 @@ where
 {
     let cancellation = CancellationToken::new();
     let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
-    let cancel = cancellation.clone();
-    run_with_signals(py, move || cancel.cancel(), move || work(budget))
+    run_with_signals(py, &cancellation, move || work(budget))
 }
 
 fn backend_of(name: &str) -> PyResult<Backend> {
@@ -621,34 +696,11 @@ fn stop_of(stop: Option<&str>, extra_primes: Option<usize>) -> PyResult<Rational
     }
 }
 
-/// The compute options of a prime-field call.
-///
-/// `stop` and `extra_primes` describe the multimodular engine, which runs
-/// over the rational numbers alone. Passing either here is a `ValueError`
-/// and not a silent no-op.
 fn compute_options(
     backend: Option<&str>,
-    timeout: Option<f64>,
-    memory_limit: Option<usize>,
+    budget: Budget,
     threads: Option<usize>,
-    stop: Option<&str>,
-    extra_primes: Option<usize>,
-    cancellation: Option<&CancellationToken>,
 ) -> PyResult<ComputeOptions> {
-    for (name, given) in [
-        ("stop", stop.is_some()),
-        ("extra_primes", extra_primes.is_some()),
-    ] {
-        if given {
-            return Err(PyValueError::new_err(format!(
-                "{name} describes the rational engine, and the ring is a prime field"
-            )));
-        }
-    }
-    let mut budget = budget_of(timeout, memory_limit)?;
-    if let Some(token) = cancellation {
-        budget = budget.cancellation((*token).clone());
-    }
     let mut options = ComputeOptions::new().budget(budget);
     if let Some(name) = backend {
         options = options.backend(backend_of(name)?);
@@ -660,48 +712,30 @@ fn compute_options(
 }
 
 fn rational_options(
-    backend: Option<&str>,
-    timeout: Option<f64>,
-    memory_limit: Option<usize>,
-    threads: Option<usize>,
+    options: ComputeOptions,
     stop: Option<&str>,
     extra_primes: Option<usize>,
-    cancellation: Option<&CancellationToken>,
 ) -> PyResult<RationalOptions> {
-    let mut budget = budget_of(timeout, memory_limit)?;
-    if let Some(token) = cancellation {
-        budget = budget.cancellation((*token).clone());
-    }
-    let mut options = ComputeOptions::new().budget(budget);
-    if let Some(name) = backend {
-        options = options.backend(backend_of(name)?);
-    }
-    if let Some(count) = threads {
-        options = options.threads(count);
-    }
     Ok(RationalOptions::new()
         .compute(options)
         .stop(stop_of(stop, extra_primes)?))
 }
 
-/// A coefficient a caller passes to `PolynomialRing.polynomial`.
-fn coefficient_of(value: &Bound<'_, PyAny>) -> PyResult<Coefficient> {
-    if let Ok((numerator, denominator)) = value.extract::<(BigInt, BigInt)>() {
-        return Ok(Coefficient::Fraction {
-            numerator,
-            denominator,
-        });
-    }
-    if let Ok(integer) = value.extract::<BigInt>() {
-        return Ok(Coefficient::Integer(integer));
-    }
-    if let Ok(rational) = value.extract::<BigRational>() {
-        return Ok(Coefficient::Rational(rational));
-    }
-    Err(PyValueError::new_err(
-        "a coefficient is an int, a fractions.Fraction, or a (numerator, denominator) pair"
-            .to_string(),
-    ))
+/// Read an exact coefficient for the ring to normalize.
+fn coefficient_of(value: &Bound<'_, PyAny>) -> Option<Coefficient> {
+    let (numerator, denominator) = if let Ok(pair) = value.extract::<(BigInt, BigInt)>() {
+        pair
+    } else if let Ok(integer) = value.extract::<BigInt>() {
+        return Some(Coefficient::Integer(integer));
+    } else {
+        let numerator = value.getattr("numerator").ok()?.extract().ok()?;
+        let denominator = value.getattr("denominator").ok()?.extract().ok()?;
+        (numerator, denominator)
+    };
+    Some(Coefficient::Fraction {
+        numerator,
+        denominator,
+    })
 }
 
 fn exponents_of(exponents: &[BigInt]) -> PyResult<Vec<u16>> {
@@ -758,12 +792,7 @@ fn operation_error(py: Python<'_>, error: ArithmeticError) -> PyErr {
     match error {
         ArithmeticError::RingMismatch => foreign_argument(py),
         ArithmeticError::CoefficientConversion(error) => of_ring(py, error),
-        ArithmeticError::ExponentLimit { limit } => raise_with(
-            py,
-            &exceptions(py).limit_exceeded,
-            error.to_string(),
-            |value| value.setattr("limit", limit),
-        ),
+        ArithmeticError::ExponentLimit { limit } => raise_limit(py, error.to_string(), limit),
         ArithmeticError::Timeout => raise(py, &exceptions(py).timeout, error.to_string()),
         ArithmeticError::MemoryLimitExceeded => {
             raise(py, &exceptions(py).memory_limit, error.to_string())
@@ -811,7 +840,7 @@ fn binary_operation(
     let right = match other.downcast::<PyPolynomial>() {
         Ok(value) => value.get().inner.clone(),
         Err(_) => {
-            let Some(scalar) = scalar_from(other)? else {
+            let Some(scalar) = coefficient_of(other) else {
                 return match unsupported {
                     UnsupportedOperand::ReturnNotImplemented => Ok(py.NotImplemented()),
                     UnsupportedOperand::RaiseTypeError => Err(PyTypeError::new_err(
@@ -819,7 +848,7 @@ fn binary_operation(
                     )),
                 };
             };
-            scalar_polynomial(left, &scalar).map_err(|error| of_ring(py, error))?
+            scalar_polynomial(left, scalar).map_err(|error| of_ring(py, error))?
         }
     };
     if ring_of(left) != ring_of(&right) {
@@ -976,23 +1005,13 @@ fn multiply_polynomials(
 
 fn scalar_polynomial(
     template: &AnyPolynomial,
-    scalar: &Coefficient,
+    scalar: Coefficient,
 ) -> Result<AnyPolynomial, RingError> {
     let nvars = match template {
         AnyPolynomial::Prime(value) => value.ring().nvars(),
         AnyPolynomial::Rational(value) => value.ring().nvars(),
     };
-    polynomial_from_terms(template, vec![(scalar.clone(), vec![0; nvars])])
-}
-
-fn scalar_from(value: &Bound<'_, PyAny>) -> PyResult<Option<Coefficient>> {
-    if value.extract::<BigInt>().is_ok()
-        || value.extract::<BigRational>().is_ok()
-        || value.extract::<(BigInt, BigInt)>().is_ok()
-    {
-        return Ok(Some(coefficient_of(value)?));
-    }
-    Ok(None)
+    polynomial_from_terms(template, vec![(scalar, vec![0; nvars])])
 }
 
 fn polynomial_result(py: Python<'_>, inner: AnyPolynomial) -> PyResult<Py<PyAny>> {
@@ -1005,10 +1024,77 @@ enum AnyIdeal {
     Rational(Ideal<Rationals>),
 }
 
+enum PreparedIdeal<'a> {
+    Prime(&'a Ideal<PrimeField>, ComputeOptions),
+    Rational(&'a Ideal<Rationals>, RationalOptions),
+}
+
+impl PreparedIdeal<'_> {
+    fn certify(self, py: Python<'_>, cancellation: &CancellationToken) -> PyResult<Py<PyAny>> {
+        match self {
+            Self::Prime(ideal, options) => {
+                let inner = run_with_signals(py, cancellation, move || {
+                    ideal.groebner_basis_certified(options)
+                })?
+                .map_err(|error| of_certify(py, error))?;
+                Ok(Py::new(py, PyCertified { inner })?.into_any())
+            }
+            Self::Rational(ideal, options) => {
+                let inner = run_with_signals(py, cancellation, move || {
+                    ideal.groebner_basis_certified(options)
+                })?
+                .map_err(|error| of_rational_certify(py, error))?;
+                Ok(Py::new(py, PyCertifiedRational { inner })?.into_any())
+            }
+        }
+    }
+}
+
+impl AnyIdeal {
+    fn prepare(
+        &self,
+        backend: Option<&str>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+        threads: Option<usize>,
+        stop: Option<&str>,
+        extra_primes: Option<usize>,
+    ) -> PyResult<(PreparedIdeal<'_>, CancellationToken)> {
+        if matches!(self, Self::Prime(_)) {
+            for (name, given) in [
+                ("stop", stop.is_some()),
+                ("extra_primes", extra_primes.is_some()),
+            ] {
+                if given {
+                    return Err(PyValueError::new_err(format!(
+                        "{name} describes the rational engine, and the ring is a prime field"
+                    )));
+                }
+            }
+        }
+        let cancellation = CancellationToken::new();
+        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
+        let options = compute_options(backend, budget, threads)?;
+        let prepared = match self {
+            Self::Prime(ideal) => PreparedIdeal::Prime(ideal, options),
+            Self::Rational(ideal) => {
+                PreparedIdeal::Rational(ideal, rational_options(options, stop, extra_primes)?)
+            }
+        };
+        Ok((prepared, cancellation))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum AnyBasis {
     Prime(GroebnerBasis<PrimeField>),
     Rational(GroebnerBasis<Rationals>),
+}
+
+#[derive(Clone, Debug)]
+enum AnyEqualityCheck {
+    Prime(EqualityCheck<PrimeField>),
+    Rational(EqualityCheck<Rationals>),
 }
 
 impl AnyBasis {
@@ -1043,6 +1129,12 @@ enum AnyMatrix {
 enum AnyUnivariate {
     Prime(UnivariatePolynomial<PrimeField>),
     Rational(UnivariatePolynomial<Rationals>),
+}
+
+#[derive(Clone, Debug)]
+enum AnyParametrization {
+    Prime(Parametrization<PrimeField>),
+    Rational(Parametrization<Rationals>),
 }
 
 fn ring_of_quotient(quotient: &AnyQuotient) -> AnyRing {
@@ -1153,8 +1245,8 @@ impl PyRing {
     /// The ring `Q[variables]`.
     ///
     /// The name rules and the variable cap are the ones `prime_field`
-    /// applies. A rational ring has no certified path:
-    /// `Ideal.groebner_basis_certified` raises ValueError on one.
+    /// applies. `Ideal.groebner_basis_certified` and `Ideal.certify_basis`
+    /// certify over `Q` with a `sylv-gb-cert-v3` certificate.
     #[staticmethod]
     #[pyo3(text_signature = "(variables)")]
     fn rationals(py: Python<'_>, variables: Vec<String>) -> PyResult<Self> {
@@ -1280,10 +1372,12 @@ impl PyRing {
     ) -> PyResult<PyPolynomial> {
         let mut read: Vec<(Coefficient, Vec<u16>)> = Vec::with_capacity(terms.len());
         for (coefficient, exponents) in &terms {
-            read.push((
-                coefficient_of(coefficient.bind(py))?,
-                exponents_of(exponents)?,
-            ));
+            let coefficient = coefficient_of(coefficient.bind(py)).ok_or_else(|| {
+                PyValueError::new_err(
+                    "a coefficient is an int, a fractions.Fraction, or a (numerator, denominator) pair",
+                )
+            })?;
+            read.push((coefficient, exponents_of(exponents)?));
         }
         let inner = match &self.inner {
             AnyRing::Prime(ring) => {
@@ -1690,16 +1784,16 @@ impl PyIdeal {
     /// `backend` is `"f4"` or `"classic"`, `timeout` is seconds, and
     /// `memory_limit` is bytes. `threads` is the thread count of the run,
     /// and over `Q` it is the number of prime runs the driver starts at
-    /// once. `stop` (`"unchanged"` or `"contains_input"`) and
-    /// `stop` defaults to `"contains_input"` over `Q`. `extra_primes`
-    /// describes the multimodular engine, so passing either rational-only
-    /// keyword on a prime-field ideal raises ValueError.
+    /// once. Over `Q`, `stop` accepts `"unchanged"` or `"contains_input"`
+    /// (the default). `extra_primes` sets the number of confirming primes.
+    /// Either keyword raises ValueError on a prime-field ideal.
     ///
     /// The result carries no proof. Over `F_p` use
     /// `groebner_basis_certified` for a basis an independent verifier
     /// accepted. Over `Q` the value is the result of a heuristic modular
     /// computation, and `GroebnerBasis.lift` says what its stopping rule
-    /// observed.
+    /// observed. `groebner_basis_certified` and `certify_basis` add a
+    /// certificate.
     #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
     #[pyo3(
         text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
@@ -1717,34 +1811,19 @@ impl PyIdeal {
         extra_primes: Option<usize>,
     ) -> PyResult<PyBasis> {
         let py = slf.py();
-        let inner = match &slf.get().inner {
-            AnyIdeal::Prime(ideal) => {
-                let cancellation = CancellationToken::new();
-                let options = compute_options(
-                    backend,
-                    timeout,
-                    memory_limit,
-                    threads,
-                    stop,
-                    extra_primes,
-                    Some(&cancellation),
-                )?;
-                compute_prime_basis(py, ideal, options, cancellation)?
+        let (ideal, cancellation) =
+            slf.get()
+                .inner
+                .prepare(backend, timeout, memory_limit, threads, stop, extra_primes)?;
+        let inner = run_with_signals(py, &cancellation, move || match ideal {
+            PreparedIdeal::Prime(ideal, options) => {
+                ideal.groebner_basis(options).map(AnyBasis::Prime)
             }
-            AnyIdeal::Rational(ideal) => {
-                let cancellation = CancellationToken::new();
-                let options = rational_options(
-                    backend,
-                    timeout,
-                    memory_limit,
-                    threads,
-                    stop,
-                    extra_primes,
-                    Some(&cancellation),
-                )?;
-                compute_rational_basis(py, ideal, options, cancellation)?
+            PreparedIdeal::Rational(ideal, options) => {
+                ideal.groebner_basis(options).map(AnyBasis::Rational)
             }
-        };
+        })?
+        .map_err(|error| of_compute(py, error))?;
         Ok(PyBasis { inner })
     }
 
@@ -1764,50 +1843,42 @@ impl PyIdeal {
         extra_primes: Option<usize>,
     ) -> PyResult<(PyBasis, PyComputeReport)> {
         let py = slf.py();
-        let (inner, report) = match &slf.get().inner {
-            AnyIdeal::Prime(ideal) => {
-                let cancellation = CancellationToken::new();
-                let options = compute_options(
-                    backend,
-                    timeout,
-                    memory_limit,
-                    threads,
-                    stop,
-                    extra_primes,
-                    Some(&cancellation),
-                )?;
-                compute_prime_basis_with_report(py, ideal, options, cancellation)?
-            }
-            AnyIdeal::Rational(ideal) => {
-                let cancellation = CancellationToken::new();
-                let options = rational_options(
-                    backend,
-                    timeout,
-                    memory_limit,
-                    threads,
-                    stop,
-                    extra_primes,
-                    Some(&cancellation),
-                )?;
-                compute_rational_basis_with_report(py, ideal, options, cancellation)?
-            }
-        };
-        Ok((PyBasis { inner }, report))
+        let (ideal, cancellation) =
+            slf.get()
+                .inner
+                .prepare(backend, timeout, memory_limit, threads, stop, extra_primes)?;
+        let (inner, report) = run_with_signals(py, &cancellation, move || match ideal {
+            PreparedIdeal::Prime(ideal, options) => ideal
+                .groebner_basis_with_report(options)
+                .map(|(basis, report)| (AnyBasis::Prime(basis), report)),
+            PreparedIdeal::Rational(ideal, options) => ideal
+                .groebner_basis_with_report(options)
+                .map(|(basis, report)| (AnyBasis::Rational(basis), report)),
+        })?
+        .map_err(|error| of_compute(py, error))?;
+        Ok((PyBasis { inner }, PyComputeReport { inner: report }))
     }
 
     /// The reduced Gröbner basis and the certificate an independent
     /// verifier accepted.
     ///
-    /// The value exists only after the verifier accepts the bytes, and the
-    /// basis is decoded from them. The certificate format follows the
-    /// backend: the classic backend writes `sylv-gb-cert-v1` and F4, the
-    /// default, writes `sylv-gb-cert-v2`.
+    /// Over a prime field the value is a `CertifiedGroebnerBasis`. The
+    /// certificate format follows the backend: the classic backend writes
+    /// `sylv-gb-cert-v1` and F4, the default, writes `sylv-gb-cert-v2`.
     ///
-    /// There is no certified path over `Q`, so a rational ideal raises
-    /// ValueError.
-    #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None))]
+    /// Over `Q` the value is a `CertifiedRationalBasis` with a
+    /// `sylv-gb-cert-v3` certificate. The multimodular driver is a
+    /// heuristic, and the call certifies its output. A basis the driver got
+    /// wrong is an exception and never a returned value. `stop` and
+    /// `extra_primes` configure the driver and raise ValueError on a
+    /// prime-field ideal.
+    ///
+    /// The value exists only after the verifier accepts the bytes, and the
+    /// basis is decoded from them. The `timeout`, `memory_limit`, and
+    /// signal cancellation cover the whole call.
+    #[pyo3(signature = (*, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
     #[pyo3(
-        text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None)"
+        text_signature = "($self, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
     )]
     fn groebner_basis_certified(
         slf: &Bound<'_, Self>,
@@ -1815,40 +1886,92 @@ impl PyIdeal {
         timeout: Option<f64>,
         memory_limit: Option<usize>,
         threads: Option<usize>,
-    ) -> PyResult<PyCertified> {
+        stop: Option<&str>,
+        extra_primes: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        match &slf.get().inner {
-            AnyIdeal::Prime(ideal) => {
-                let cancellation = CancellationToken::new();
-                let options = compute_options(
-                    backend,
-                    timeout,
-                    memory_limit,
-                    threads,
-                    None,
-                    None,
-                    Some(&cancellation),
-                )?;
-                let certified = run_with_signals(
-                    py,
-                    || cancellation.cancel(),
-                    move || ideal.groebner_basis_certified(options),
-                )?
-                .map_err(|e| of_certify(py, e))?;
-                Ok(PyCertified { inner: certified })
-            }
-            AnyIdeal::Rational(_) => Err(PyValueError::new_err(
-                "the rational numbers have no certified path: the lift is outside every certificate"
-                    .to_string(),
-            )),
-        }
+        let (ideal, cancellation) =
+            slf.get()
+                .inner
+                .prepare(backend, timeout, memory_limit, threads, stop, extra_primes)?;
+        ideal.certify(py, &cancellation)
     }
 
-    /// Check exact equality between a rational input ideal and a candidate.
+    /// Certify that a rational candidate is the reduced Gröbner basis of
+    /// the ideal.
+    ///
+    /// The call writes a `sylv-gb-cert-v3` certificate for the candidate
+    /// and runs the isolated verifier on it. Acceptance establishes that
+    /// the generators and the candidate generate the same ideal of
+    /// `Q[x_1, ..., x_n]`, and that the candidate is the reduced Gröbner
+    /// basis of that ideal under grevlex. The certificate has kind 0
+    /// (`is_affine` is False) when every generator and every candidate
+    /// element is homogeneous, and kind 1 otherwise.
+    ///
+    /// The call certifies one candidate and does not certify the engine
+    /// that produced it. `Inconclusive` has `reason` `"primes"` when no tried
+    /// prime confirmed the candidate. For kind 1, the divisibility check at
+    /// each prime runs against the auxiliary basis `H` of the homogenized
+    /// generators, so a wrong `H` also gives `"primes"` and a wrong
+    /// candidate does not. `Inconclusive` has `reason` `"auxiliary"` (and an
+    /// empty `primes`) when the verifier rejected `H`. It does not show that
+    /// the candidate is wrong.
+    /// `CertificateInvalid` says the verifier rejected the certificate
+    /// written for the candidate on a finding that refutes it: the
+    /// candidate is not the reduced Gröbner basis of the ideal. A rejection
+    /// that only a defect of the writer or the prime leg explains raises
+    /// `InternalDefect`. Exhaustion raises `Timeout` or
+    /// `MemoryLimitExceeded`. A limit report, including a verifier cap
+    /// stop, raises `LimitExceeded`, which sets `cap` for a cap stop.
+    /// These say nothing about the candidate.
+    ///
+    /// The method exists over `Q` only. A prime-field ideal raises
+    /// ValueError, and `groebner_basis_certified` covers that domain.
+    #[pyo3(signature = (basis, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None))]
+    #[pyo3(
+        text_signature = "($self, basis, *, backend=None, timeout=None, memory_limit=None, threads=None, stop=None, extra_primes=None)"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn certify_basis(
+        &self,
+        py: Python<'_>,
+        basis: &PyBasis,
+        backend: Option<&str>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+        threads: Option<usize>,
+        stop: Option<&str>,
+        extra_primes: Option<usize>,
+    ) -> PyResult<PyCertifiedRational> {
+        let (ideal, basis) = match (&self.inner, &basis.inner) {
+            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => (ideal, basis),
+            (AnyIdeal::Rational(_), _) => return Err(foreign_argument(py)),
+            (AnyIdeal::Prime(_), _) => {
+                return Err(PyValueError::new_err(
+                    "certify_basis is available over the rational numbers only",
+                ));
+            }
+        };
+        let cancellation = CancellationToken::new();
+        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
+        let options = rational_options(
+            compute_options(backend, budget, threads)?,
+            stop,
+            extra_primes,
+        )?;
+        let certified = run_with_signals(py, &cancellation, move || {
+            ideal.certify_basis(basis, options)
+        })?
+        .map_err(|e| of_rational_certify(py, e))?;
+        Ok(PyCertifiedRational { inner: certified })
+    }
+
+    /// Check exact equality between an input ideal and a candidate.
     ///
     /// The check validates the candidate, proves both ideal inclusions with
-    /// tracked rational cofactors, and retains the source data. It is a
-    /// library check, not an independent certificate.
+    /// tracked cofactors, and retains the source data. It is a library check,
+    /// not an independent certificate. The coefficient domain comes from
+    /// the ideal and basis.
     #[pyo3(signature = (basis, *, timeout=None, memory_limit=None))]
     #[pyo3(text_signature = "($self, basis, *, timeout=None, memory_limit=None)")]
     fn check_basis_equality(
@@ -1857,21 +1980,24 @@ impl PyIdeal {
         basis: &PyBasis,
         timeout: Option<f64>,
         memory_limit: Option<usize>,
-    ) -> PyResult<PyRationalEqualityCheck> {
-        let (ideal, basis) = match (&self.inner, &basis.inner) {
-            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => (ideal, basis),
-            (AnyIdeal::Rational(_), _) => return Err(foreign_argument(py)),
-            (AnyIdeal::Prime(_), _) => {
-                return Err(PyValueError::new_err(
-                    "exact ideal equality checks are available over the rational numbers only",
-                ));
+    ) -> PyResult<PyEqualityCheck> {
+        let inner = match (&self.inner, &basis.inner) {
+            (AnyIdeal::Prime(ideal), AnyBasis::Prime(basis)) => {
+                run_budgeted(py, timeout, memory_limit, move |budget| {
+                    ideal.check_basis_equality(basis, budget)
+                })?
+                .map(AnyEqualityCheck::Prime)
             }
-        };
-        let checked = run_budgeted(py, timeout, memory_limit, move |budget| {
-            ideal.check_basis_equality(basis, budget)
-        })?
+            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => {
+                run_budgeted(py, timeout, memory_limit, move |budget| {
+                    ideal.check_basis_equality(basis, budget)
+                })?
+                .map(AnyEqualityCheck::Rational)
+            }
+            _ => return Err(foreign_argument(py)),
+        }
         .map_err(|error| of_equality(py, error))?;
-        Ok(PyRationalEqualityCheck { inner: checked })
+        Ok(PyEqualityCheck { inner })
     }
 
     fn __repr__(&self) -> String {
@@ -1881,66 +2007,6 @@ impl PyIdeal {
         };
         format!("Ideal({count} generators)")
     }
-}
-
-fn compute_prime_basis(
-    py: Python<'_>,
-    ideal: &Ideal<PrimeField>,
-    options: ComputeOptions,
-    cancellation: CancellationToken,
-) -> PyResult<AnyBasis> {
-    let basis = run_with_signals(
-        py,
-        || cancellation.cancel(),
-        move || ideal.groebner_basis(options),
-    )?
-    .map_err(|error| of_compute(py, error))?;
-    Ok(AnyBasis::Prime(basis))
-}
-
-fn compute_rational_basis(
-    py: Python<'_>,
-    ideal: &Ideal<Rationals>,
-    options: RationalOptions,
-    cancellation: CancellationToken,
-) -> PyResult<AnyBasis> {
-    let basis = run_with_signals(
-        py,
-        || cancellation.cancel(),
-        move || ideal.groebner_basis(options),
-    )?
-    .map_err(|error| of_compute(py, error))?;
-    Ok(AnyBasis::Rational(basis))
-}
-
-fn compute_prime_basis_with_report(
-    py: Python<'_>,
-    ideal: &Ideal<PrimeField>,
-    options: ComputeOptions,
-    cancellation: CancellationToken,
-) -> PyResult<(AnyBasis, PyComputeReport)> {
-    let (basis, report) = run_with_signals(
-        py,
-        || cancellation.cancel(),
-        move || ideal.groebner_basis_with_report(options),
-    )?
-    .map_err(|error| of_compute(py, error))?;
-    Ok((AnyBasis::Prime(basis), PyComputeReport { inner: report }))
-}
-
-fn compute_rational_basis_with_report(
-    py: Python<'_>,
-    ideal: &Ideal<Rationals>,
-    options: RationalOptions,
-    cancellation: CancellationToken,
-) -> PyResult<(AnyBasis, PyComputeReport)> {
-    let (basis, report) = run_with_signals(
-        py,
-        || cancellation.cancel(),
-        move || ideal.groebner_basis_with_report(options),
-    )?
-    .map_err(|error| of_compute(py, error))?;
-    Ok((AnyBasis::Rational(basis), PyComputeReport { inner: report }))
 }
 
 /// A reduced Gröbner basis under grevlex.
@@ -2338,50 +2404,64 @@ impl PyBasis {
     }
 }
 
-/// A successful exact rational ideal equality check with origin data.
-#[pyclass(frozen, name = "RationalEqualityCheck", module = "sylvester")]
-struct PyRationalEqualityCheck {
-    inner: RationalEqualityCheck,
+/// A successful exact ideal equality check with origin data.
+#[pyclass(frozen, name = "EqualityCheck", module = "sylvester")]
+struct PyEqualityCheck {
+    inner: AnyEqualityCheck,
 }
 
 #[pymethods]
-impl PyRationalEqualityCheck {
+impl PyEqualityCheck {
     /// The input ideal retained by the check.
     #[getter]
     fn input(&self) -> PyIdeal {
-        PyIdeal {
-            inner: AnyIdeal::Rational(self.inner.input().clone()),
-        }
+        let inner = match &self.inner {
+            AnyEqualityCheck::Prime(checked) => AnyIdeal::Prime(checked.input().clone()),
+            AnyEqualityCheck::Rational(checked) => AnyIdeal::Rational(checked.input().clone()),
+        };
+        PyIdeal { inner }
     }
 
     /// The candidate basis retained by the check.
     #[getter]
     fn basis(&self) -> PyBasis {
-        PyBasis {
-            inner: AnyBasis::Rational(self.inner.basis().clone()),
-        }
+        let inner = match &self.inner {
+            AnyEqualityCheck::Prime(checked) => AnyBasis::Prime(checked.basis().clone()),
+            AnyEqualityCheck::Rational(checked) => AnyBasis::Rational(checked.basis().clone()),
+        };
+        PyBasis { inner }
     }
 
     /// The cofactor rows, in basis and input generator order.
     #[getter]
     fn origins(&self) -> Vec<Vec<PyPolynomial>> {
-        self.inner
-            .origins()
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|polynomial| PyPolynomial {
-                        inner: AnyPolynomial::Rational(polynomial.clone()),
-                    })
-                    .collect()
-            })
-            .collect()
+        fn rows<T: Clone>(
+            source: &[Vec<T>],
+            wrap: impl Fn(T) -> AnyPolynomial,
+        ) -> Vec<Vec<PyPolynomial>> {
+            source
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .cloned()
+                        .map(|poly| PyPolynomial { inner: wrap(poly) })
+                        .collect()
+                })
+                .collect()
+        }
+        match &self.inner {
+            AnyEqualityCheck::Prime(checked) => rows(checked.origins(), AnyPolynomial::Prime),
+            AnyEqualityCheck::Rational(checked) => rows(checked.origins(), AnyPolynomial::Rational),
+        }
     }
 
     /// Counters from the exact check.
     #[getter]
     fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let metrics = self.inner.metrics();
+        let metrics = match &self.inner {
+            AnyEqualityCheck::Prime(checked) => checked.metrics(),
+            AnyEqualityCheck::Rational(checked) => checked.metrics(),
+        };
         let result = PyDict::new(py);
         result.set_item("raw_basis_elements", metrics.raw_basis_elements)?;
         result.set_item("raw_basis_terms", metrics.raw_basis_terms)?;
@@ -2390,11 +2470,11 @@ impl PyRationalEqualityCheck {
     }
 
     fn __repr__(&self) -> String {
-        format!(
-            "RationalEqualityCheck({} basis elements, {} origin rows)",
-            self.inner.basis().len(),
-            self.inner.origins().len()
-        )
+        let (basis, origins) = match &self.inner {
+            AnyEqualityCheck::Prime(checked) => (checked.basis().len(), checked.origins().len()),
+            AnyEqualityCheck::Rational(checked) => (checked.basis().len(), checked.origins().len()),
+        };
+        format!("EqualityCheck({basis} basis elements, {origins} origin rows)")
     }
 }
 
@@ -2738,6 +2818,42 @@ impl PyFiniteQuotient {
         Ok(PyUnivariatePolynomial { inner })
     }
 
+    /// Express each ring variable as a polynomial in a quotient parameter.
+    ///
+    /// Returns `None` when powers of the parameter do not span the quotient.
+    #[pyo3(signature = (parameter, *, timeout=None, memory_limit=None))]
+    #[pyo3(text_signature = "($self, parameter, *, timeout=None, memory_limit=None)")]
+    fn parametrize(
+        &self,
+        py: Python<'_>,
+        parameter: &PyPolynomial,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<Option<PyParametrization>> {
+        let inner = match (&self.inner, &parameter.inner) {
+            (AnyQuotient::Prime(quotient), AnyPolynomial::Prime(value)) => {
+                run_budgeted(py, timeout, memory_limit, move |budget| {
+                    quotient.parametrize(value, budget)
+                })?
+                .map_err(|error| of_quotient(py, error))?
+                .map(|value| PyParametrization {
+                    inner: AnyParametrization::Prime(value),
+                })
+            }
+            (AnyQuotient::Rational(quotient), AnyPolynomial::Rational(value)) => {
+                run_budgeted(py, timeout, memory_limit, move |budget| {
+                    quotient.parametrize(value, budget)
+                })?
+                .map_err(|error| of_quotient(py, error))?
+                .map(|value| PyParametrization {
+                    inner: AnyParametrization::Rational(value),
+                })
+            }
+            _ => return Err(foreign_argument(py)),
+        };
+        Ok(inner)
+    }
+
     fn __repr__(&self) -> String {
         format!("FiniteQuotient(dimension={})", self.dimension())
     }
@@ -2957,6 +3073,68 @@ impl PyUnivariatePolynomial {
     }
 }
 
+/// A monogenic presentation of a finite quotient.
+#[pyclass(frozen, name = "Parametrization", module = "sylvester")]
+struct PyParametrization {
+    inner: AnyParametrization,
+}
+
+#[pymethods]
+impl PyParametrization {
+    /// The monic minimal polynomial of the parameter.
+    #[getter]
+    fn minimal_polynomial(&self) -> PyUnivariatePolynomial {
+        let inner = match &self.inner {
+            AnyParametrization::Prime(value) => {
+                AnyUnivariate::Prime(value.minimal_polynomial().clone())
+            }
+            AnyParametrization::Rational(value) => {
+                AnyUnivariate::Rational(value.minimal_polynomial().clone())
+            }
+        };
+        PyUnivariatePolynomial { inner }
+    }
+
+    /// One polynomial for each ring variable, in ring order.
+    #[getter]
+    fn variable_polynomials(&self) -> Vec<PyUnivariatePolynomial> {
+        match &self.inner {
+            AnyParametrization::Prime(value) => value
+                .variable_polynomials()
+                .iter()
+                .cloned()
+                .map(|inner| PyUnivariatePolynomial {
+                    inner: AnyUnivariate::Prime(inner),
+                })
+                .collect(),
+            AnyParametrization::Rational(value) => value
+                .variable_polynomials()
+                .iter()
+                .cloned()
+                .map(|inner| PyUnivariatePolynomial {
+                    inner: AnyUnivariate::Rational(inner),
+                })
+                .collect(),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Parametrization(variables={})",
+            match &self.inner {
+                AnyParametrization::Prime(value) => value.variable_polynomials().len(),
+                AnyParametrization::Rational(value) => value.variable_polynomials().len(),
+            }
+        )
+    }
+}
+
+#[derive(FromPyObject)]
+enum ReductionQueries {
+    One(String),
+    Many(Vec<String>),
+}
+
 /// A saved input, basis, and untrusted provenance claim.
 #[pyclass(frozen, name = "ResultEnvelope", module = "sylvester")]
 struct PyResultEnvelope {
@@ -2984,25 +3162,31 @@ impl PyResultEnvelope {
         py: Python<'_>,
         ideal: &PyIdeal,
         basis: &PyBasis,
-        certificate: Option<Vec<u8>>,
+        certificate: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
         memory_limit: Option<usize>,
     ) -> PyResult<Self> {
         let cancellation = CancellationToken::new();
-        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
+        let deadline = snapshot_deadline(timeout)?;
+        let budget = cancellable_budget(None, memory_limit, &cancellation)?;
         let inner = match (&ideal.inner, &basis.inner) {
-            (AnyIdeal::Prime(ideal), AnyBasis::Prime(basis)) => run_with_signals(
-                py,
-                || cancellation.cancel(),
-                move || ResultEnvelope::from_prime(ideal, basis, certificate.as_deref(), budget),
-            )?
-            .map_err(|error| of_envelope(py, error))?,
+            (AnyIdeal::Prime(ideal), AnyBasis::Prime(basis)) => {
+                let certificate = certificate
+                    .map(|data| envelope_bytes(py, data, memory_limit, deadline))
+                    .transpose()?;
+                run_with_signals(py, &cancellation, move || {
+                    let budget =
+                        snapshot_budget(budget, certificate.as_ref(), memory_limit, deadline);
+                    ResultEnvelope::from_prime(ideal, basis, certificate.as_deref(), budget)
+                })?
+                .map_err(|error| of_envelope(py, error))?
+            }
             _ => return Err(foreign_argument(py)),
         };
         Ok(PyResultEnvelope { inner })
     }
 
-    /// Record a certified prime-field basis after matching its certificate.
+    /// Record a certified prime-field basis for its checked input.
     #[staticmethod]
     #[pyo3(signature = (ideal, certified, *, timeout=None, memory_limit=None))]
     #[pyo3(text_signature = "(ideal, certified, *, timeout=None, memory_limit=None)")]
@@ -3018,16 +3202,44 @@ impl PyResultEnvelope {
         let inner = match &ideal.inner {
             AnyIdeal::Prime(ideal) => {
                 let certified = &certified.inner;
-                run_with_signals(
-                    py,
-                    || cancellation.cancel(),
-                    move || ResultEnvelope::from_certified(ideal, certified, budget),
-                )?
+                run_with_signals(py, &cancellation, move || {
+                    ResultEnvelope::from_certified(ideal, certified, budget)
+                })?
                 .map_err(|error| of_envelope(py, error))?
             }
             AnyIdeal::Rational(_) => {
                 return Err(PyValueError::new_err(
-                    "the rational numbers have no certified path".to_string(),
+                    "a rational ideal takes from_certified_rational".to_string(),
+                ));
+            }
+        };
+        Ok(PyResultEnvelope { inner })
+    }
+
+    /// Record a certified rational basis for its checked input.
+    #[staticmethod]
+    #[pyo3(signature = (ideal, certified, *, timeout=None, memory_limit=None))]
+    #[pyo3(text_signature = "(ideal, certified, *, timeout=None, memory_limit=None)")]
+    fn from_certified_rational(
+        py: Python<'_>,
+        ideal: &PyIdeal,
+        certified: &PyCertifiedRational,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<Self> {
+        let cancellation = CancellationToken::new();
+        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
+        let inner = match &ideal.inner {
+            AnyIdeal::Rational(ideal) => {
+                let certified = &certified.inner;
+                run_with_signals(py, &cancellation, move || {
+                    ResultEnvelope::from_certified_rational(ideal, certified, budget)
+                })?
+                .map_err(|error| of_envelope(py, error))?
+            }
+            AnyIdeal::Prime(_) => {
+                return Err(PyValueError::new_err(
+                    "a prime-field ideal takes from_certified".to_string(),
                 ));
             }
         };
@@ -3048,12 +3260,12 @@ impl PyResultEnvelope {
         let cancellation = CancellationToken::new();
         let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
         let inner = match (&ideal.inner, &basis.inner) {
-            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => run_with_signals(
-                py,
-                || cancellation.cancel(),
-                move || ResultEnvelope::from_rational(ideal, basis, budget),
-            )?
-            .map_err(|error| of_envelope(py, error))?,
+            (AnyIdeal::Rational(ideal), AnyBasis::Rational(basis)) => {
+                run_with_signals(py, &cancellation, move || {
+                    ResultEnvelope::from_rational(ideal, basis, budget)
+                })?
+                .map_err(|error| of_envelope(py, error))?
+            }
             _ => return Err(foreign_argument(py)),
         };
         Ok(PyResultEnvelope { inner })
@@ -3065,16 +3277,105 @@ impl PyResultEnvelope {
     #[pyo3(text_signature = "(checked, *, timeout=None, memory_limit=None)")]
     fn from_checked_rational(
         py: Python<'_>,
-        checked: &PyRationalEqualityCheck,
+        checked: &PyEqualityCheck,
         timeout: Option<f64>,
         memory_limit: Option<usize>,
     ) -> PyResult<Self> {
-        let checked = &checked.inner;
+        let AnyEqualityCheck::Rational(checked) = &checked.inner else {
+            return Err(PyValueError::new_err(
+                "from_checked_rational requires an EqualityCheck over the rational numbers",
+            ));
+        };
         let inner = run_budgeted(py, timeout, memory_limit, move |budget| {
             ResultEnvelope::from_checked_rational(checked, budget)
         })?
         .map_err(|error| of_envelope(py, error))?;
         Ok(PyResultEnvelope { inner })
+    }
+
+    /// Return Lean source for the saved input and basis.
+    ///
+    /// The default "ideal" claim requires a reduced Gröbner basis and
+    /// proves ideal equality with Mathlib. Only "ideal" accepts reduce.
+    /// Pass an expression or a sequence of expressions. One adds reduce_mem
+    /// and reduce_eq. Several add numbered pairs, starting at reduce_mem_1
+    /// and reduce_eq_1. The "points" claim classifies solutions
+    /// on a prime-field grid of at most max_points assignments (default 4096).
+    ///
+    /// The namespace defaults to Sylvester.Receipt. Use distinct names
+    /// when importing several receipts. Run Lean to check the source.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, namespace="Receipt", claim="ideal", reduce=None, max_points=None, timeout=None, memory_limit=None))]
+    fn lean_receipt(
+        &self,
+        py: Python<'_>,
+        namespace: &str,
+        claim: &str,
+        reduce: Option<ReductionQueries>,
+        max_points: Option<usize>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<String> {
+        let record = &self.inner;
+        let expressions = match &reduce {
+            None => &[][..],
+            Some(ReductionQueries::One(expr)) => std::slice::from_ref(expr),
+            Some(ReductionQueries::Many(exprs)) => exprs.as_slice(),
+        };
+        let queries = expressions.iter().map(String::as_str).collect::<Vec<_>>();
+        let options = LeanOptions {
+            namespace,
+            claim: LeanClaim::parse(claim, &queries, max_points).map_err(PyValueError::new_err)?,
+        };
+        run_budgeted(py, timeout, memory_limit, move |budget| {
+            record.lean_receipt(options, budget)
+        })?
+        .map_err(|error| match error {
+            LeanError::Record(inner) => of_envelope(py, inner),
+            LeanError::Reduction(inner) => of_expression(py, inner),
+            LeanError::Namespace => PyValueError::new_err(error.to_string()),
+            LeanError::Points(inner) => of_points(py, inner),
+        })
+    }
+
+    /// Return all assignments where the saved input and basis vanish.
+    ///
+    /// The result is ordered by the record's variable order. The method
+    /// checks that the two lists agree on the whole bounded grid. It does
+    /// not establish ideal equality or the Gröbner property.
+    #[pyo3(signature = (*, max_points=4096, timeout=None, memory_limit=None))]
+    #[pyo3(text_signature = "($self, *, max_points=4096, timeout=None, memory_limit=None)")]
+    fn points(
+        &self,
+        py: Python<'_>,
+        max_points: usize,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<Vec<Vec<u64>>> {
+        let record = &self.inner;
+        let points = run_budgeted(py, timeout, memory_limit, move |budget| {
+            record.points(max_points, budget)
+        })?
+        .map_err(|error| of_points(py, error))?;
+        Ok(points.into_points())
+    }
+
+    /// Recheck a loaded prime-field record for exact ideal equality.
+    #[pyo3(signature = (*, timeout=None, memory_limit=None))]
+    fn check_prime(
+        &self,
+        py: Python<'_>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+    ) -> PyResult<PyEqualityCheck> {
+        let record = &self.inner;
+        let checked = run_budgeted(py, timeout, memory_limit, move |budget| {
+            record.check_prime(budget)
+        })?
+        .map_err(|error| of_envelope(py, error))?;
+        Ok(PyEqualityCheck {
+            inner: AnyEqualityCheck::Prime(checked),
+        })
     }
 
     /// Recheck a loaded rational record for exact ideal equality.
@@ -3085,13 +3386,15 @@ impl PyResultEnvelope {
         py: Python<'_>,
         timeout: Option<f64>,
         memory_limit: Option<usize>,
-    ) -> PyResult<PyRationalEqualityCheck> {
+    ) -> PyResult<PyEqualityCheck> {
         let record = &self.inner;
         let checked = run_budgeted(py, timeout, memory_limit, move |budget| {
             record.check_rational(budget)
         })?
         .map_err(|error| of_envelope(py, error))?;
-        Ok(PyRationalEqualityCheck { inner: checked })
+        Ok(PyEqualityCheck {
+            inner: AnyEqualityCheck::Rational(checked),
+        })
     }
 
     /// Load a record without trusting its provenance or certificate.
@@ -3105,13 +3408,13 @@ impl PyResultEnvelope {
         memory_limit: Option<usize>,
     ) -> PyResult<Self> {
         let cancellation = CancellationToken::new();
-        let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
-        let data = envelope_bytes(py, data, memory_limit)?;
-        let inner = run_with_signals(
-            py,
-            || cancellation.cancel(),
-            move || ResultEnvelope::from_json(&data, budget),
-        )?
+        let budget = cancellable_budget(None, memory_limit, &cancellation)?;
+        let deadline = snapshot_deadline(timeout)?;
+        let data = envelope_bytes(py, data, memory_limit, deadline)?;
+        let inner = run_with_signals(py, &cancellation, move || {
+            let budget = snapshot_budget(budget, Some(&data), memory_limit, deadline);
+            ResultEnvelope::from_json(&data, budget)
+        })?
         .map_err(|error| of_envelope(py, error))?;
         Ok(PyResultEnvelope { inner })
     }
@@ -3128,7 +3431,7 @@ impl PyResultEnvelope {
         let cancellation = CancellationToken::new();
         let budget = cancellable_budget(timeout, memory_limit, &cancellation)?;
         let record = &self.inner;
-        let data = run_with_signals(py, || cancellation.cancel(), move || record.to_json(budget))?
+        let data = run_with_signals(py, &cancellation, move || record.to_json(budget))?
             .map_err(|error| of_envelope(py, error))?;
         Ok(PyBytes::new(py, &data))
     }
@@ -3182,37 +3485,74 @@ impl PyResultEnvelope {
     }
 
     /// Verify and match the stored prime certificate.
-    #[pyo3(signature = (*, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, timeout=None, memory_limit=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
     #[pyo3(
-        text_signature = "($self, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
+        text_signature = "($self, *, timeout=None, memory_limit=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
     )]
     fn verify_prime(
         &self,
         py: Python<'_>,
         timeout: Option<f64>,
+        memory_limit: Option<usize>,
         max_bytes: Option<usize>,
         max_work_units: Option<u64>,
         max_intermediate_bytes: Option<usize>,
         max_live_bytes: Option<usize>,
     ) -> PyResult<PyVerified> {
-        let mut caps = verification_limits(
-            None,
+        let caps = verification_limits(
+            timeout,
             max_bytes,
             max_work_units,
             max_intermediate_bytes,
             max_live_bytes,
         )?;
-        let cancellation = CancellationToken::new();
-        caps.cancellation = Some(cancellation.shared_flag());
-        let budget = cancellable_budget(timeout, None, &cancellation)?;
-        let record = &self.inner;
-        let verified = run_with_signals(
+        let data = verify_and_import(
             py,
-            || cancellation.cancel(),
-            move || record.verify_prime(&caps, budget),
-        )?
-        .map_err(|error| of_envelope(py, error))?;
-        verified_to_python(py, verified)
+            caps,
+            Some((&self.inner, memory_limit)),
+            |caps, budget| self.inner.verify_prime(caps, budget),
+            import_prime,
+        )?;
+        PyVerified::wrap(py, data)
+    }
+
+    /// Verify and match the stored `sylv-gb-cert-v3` certificate.
+    ///
+    /// The saved provenance claim has no effect. Acceptance establishes the
+    /// v3 statement for the certificate's own input list, and the match
+    /// shows that the record's input and basis are those lists. The
+    /// keywords are those of `verify_prime`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, timeout=None, memory_limit=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
+    #[pyo3(
+        text_signature = "($self, *, timeout=None, memory_limit=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
+    )]
+    fn verify_rational(
+        &self,
+        py: Python<'_>,
+        timeout: Option<f64>,
+        memory_limit: Option<usize>,
+        max_bytes: Option<usize>,
+        max_work_units: Option<u64>,
+        max_intermediate_bytes: Option<usize>,
+        max_live_bytes: Option<usize>,
+    ) -> PyResult<PyVerifiedRational> {
+        let caps = verification_limits(
+            timeout,
+            max_bytes,
+            max_work_units,
+            max_intermediate_bytes,
+            max_live_bytes,
+        )?;
+        let data = verify_and_import(
+            py,
+            caps,
+            Some((&self.inner, memory_limit)),
+            |caps, budget| self.inner.verify_rational(caps, budget),
+            import_rational,
+        )?;
+        PyVerifiedRational::wrap(py, data)
     }
 
     fn __repr__(&self) -> String {
@@ -3261,6 +3601,64 @@ impl PyCertified {
             "CertifiedGroebnerBasis({} polynomials, {} certificate bytes)",
             self.inner.basis().len(),
             self.inner.certificate().len()
+        )
+    }
+}
+
+/// A rational basis and the `sylv-gb-cert-v3` certificate the isolated
+/// verifier accepted for it.
+///
+/// Acceptance establishes that the generators in the certificate and the
+/// basis generate the same ideal of `Q[x_1, ..., x_n]`, and that the basis
+/// is the reduced Gröbner basis of that ideal under grevlex. The call that
+/// returned the value compared the certificate's generators and basis with
+/// its own lists, term by term. The trust boundary is the verifier, which
+/// is trusted, unproven code.
+#[pyclass(frozen, name = "CertifiedRationalBasis", module = "sylvester")]
+struct PyCertifiedRational {
+    inner: CertifiedRationalBasis,
+}
+
+#[pymethods]
+impl PyCertifiedRational {
+    /// The basis the verifier accepted, decoded from the certificate.
+    ///
+    /// The lift record of a computed basis is kept as the driver produced
+    /// it. It is a heuristic's record, and the certificate establishes the
+    /// claim.
+    #[getter]
+    fn basis(&self) -> PyBasis {
+        PyBasis {
+            inner: AnyBasis::Rational(self.inner.basis().clone()),
+        }
+    }
+
+    /// The certificate bytes, which `sylvester.verify_rational` reads back.
+    #[getter]
+    fn certificate<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.inner.certificate())
+    }
+
+    /// True for a kind 1 certificate, False for kind 0.
+    ///
+    /// Kind 0 covers homogeneous generators and a homogeneous basis. Kind 1
+    /// covers every other input and certifies through an auxiliary basis of
+    /// the homogenized generators.
+    #[getter]
+    fn is_affine(&self) -> bool {
+        self.inner.is_affine()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CertifiedRationalBasis({} polynomials, {} certificate bytes, affine={})",
+            self.inner.basis().len(),
+            self.inner.certificate().len(),
+            if self.inner.is_affine() {
+                "True"
+            } else {
+                "False"
+            }
         )
     }
 }
@@ -3445,15 +3843,24 @@ fn set_pair_counters(dict: &Bound<'_, PyDict>, counters: &sylvester::F4Counters)
 /// A basis an independent verifier accepted, with the input it was checked
 /// against.
 ///
-/// Neither certificate schema carries variable names, so the polynomials
-/// print under the synthetic names `x1 .. xn`. They are positions, not the
-/// names the caller used.
+/// A matched record supplies the variable names. Raw certificate bytes
+/// carry only positions, so `verify` uses `x1 .. xn`.
 #[pyclass(frozen, name = "VerifiedGroebnerBasis", module = "sylvester")]
 struct PyVerified {
-    modulus: u64,
-    nvars: usize,
-    input: Vec<Polynomial<PrimeField>>,
-    basis: Vec<Polynomial<PrimeField>>,
+    input: Ideal<PrimeField>,
+    basis: Py<PyBasis>,
+}
+
+impl PyVerified {
+    fn wrap(py: Python<'_>, (input, basis): (Ideal, GroebnerBasis)) -> PyResult<Self> {
+        let basis = Py::new(
+            py,
+            PyBasis {
+                inner: AnyBasis::Prime(basis),
+            },
+        )?;
+        Ok(Self { input, basis })
+    }
 }
 
 #[pymethods]
@@ -3461,19 +3868,20 @@ impl PyVerified {
     /// The prime the certificate names. The verifier proved it prime.
     #[getter]
     fn modulus(&self) -> u64 {
-        self.modulus
+        self.input.ring().modulus()
     }
 
     /// The number of variables.
     #[getter]
     fn nvars(&self) -> usize {
-        self.nvars
+        self.input.ring().nvars()
     }
 
     /// The input polynomials, in certificate order.
     #[getter]
     fn input(&self) -> Vec<PyPolynomial> {
         self.input
+            .generators()
             .iter()
             .map(|f| PyPolynomial {
                 inner: AnyPolynomial::Prime(f.clone()),
@@ -3483,21 +3891,96 @@ impl PyVerified {
 
     /// The reduced basis, sorted strictly descending by leading monomial.
     #[getter]
-    fn basis(&self) -> Vec<PyPolynomial> {
-        self.basis
-            .iter()
-            .map(|f| PyPolynomial {
-                inner: AnyPolynomial::Prime(f.clone()),
-            })
-            .collect()
+    fn basis(&self, py: Python<'_>) -> Py<PyBasis> {
+        self.basis.clone_ref(py)
     }
 
     fn __repr__(&self) -> String {
         format!(
             "VerifiedGroebnerBasis(modulus={}, nvars={}, {} polynomials)",
-            self.modulus,
-            self.nvars,
-            self.basis.len()
+            self.input.ring().modulus(),
+            self.input.ring().nvars(),
+            self.basis.get().inner.len()
+        )
+    }
+}
+
+/// A rational basis an isolated verifier accepted, with the input it was
+/// checked against.
+///
+/// A matched record supplies the variable names. Raw certificate bytes
+/// carry only positions, so `verify_rational` uses `x1 .. xn`.
+#[pyclass(frozen, name = "VerifiedRationalBasis", module = "sylvester")]
+struct PyVerifiedRational {
+    prime: u64,
+    affine: bool,
+    input: Ideal<Rationals>,
+    basis: Py<PyBasis>,
+}
+
+impl PyVerifiedRational {
+    fn wrap(py: Python<'_>, (input, basis, prime, affine): RationalImport) -> PyResult<Self> {
+        let basis = Py::new(
+            py,
+            PyBasis {
+                inner: AnyBasis::Rational(basis),
+            },
+        )?;
+        Ok(Self {
+            input,
+            basis,
+            prime,
+            affine,
+        })
+    }
+}
+
+#[pymethods]
+impl PyVerifiedRational {
+    /// The prime of the certificate's prime section. The verifier proved it
+    /// prime.
+    #[getter]
+    fn prime(&self) -> u64 {
+        self.prime
+    }
+
+    /// The number of variables of the ring of the input.
+    #[getter]
+    fn nvars(&self) -> usize {
+        self.input.ring().nvars()
+    }
+
+    /// True for a kind 1 certificate, False for kind 0.
+    #[getter]
+    fn is_affine(&self) -> bool {
+        self.affine
+    }
+
+    /// The input polynomials, in certificate order.
+    #[getter]
+    fn input(&self) -> Vec<PyPolynomial> {
+        self.input
+            .generators()
+            .iter()
+            .map(|f| PyPolynomial {
+                inner: AnyPolynomial::Rational(f.clone()),
+            })
+            .collect()
+    }
+
+    /// The reduced basis, sorted strictly descending by leading monomial.
+    #[getter]
+    fn basis(&self, py: Python<'_>) -> Py<PyBasis> {
+        self.basis.clone_ref(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "VerifiedRationalBasis(prime={}, nvars={}, affine={}, {} polynomials)",
+            self.prime,
+            self.input.ring().nvars(),
+            if self.affine { "True" } else { "False" },
+            self.basis.get().inner.len()
         )
     }
 }
@@ -3529,109 +4012,206 @@ fn verification_limits(
     Ok(limits)
 }
 
-fn certificate_bytes(
+enum InputBytes {
+    Immutable(PyBackedBytes),
+    Snapshot(Vec<u8>),
+}
+
+impl std::ops::Deref for InputBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Immutable(data) => data,
+            Self::Snapshot(data) => data,
+        }
+    }
+}
+
+fn checked_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    max_bytes: usize,
-) -> PyResult<Vec<u8>> {
+    cap: usize,
+    deadline: Option<Instant>,
+    exceeded: impl Fn() -> PyErr,
+) -> PyResult<InputBytes> {
+    check_snapshot(py, deadline)?;
+    if let Ok(bytes) = data.downcast::<PyBytes>() {
+        let payload = PyBackedBytes::from(bytes.clone());
+        if payload.len() > cap {
+            return Err(exceeded());
+        }
+        return Ok(InputBytes::Immutable(payload));
+    }
+    if data.is_instance_of::<PyString>() || data.downcast::<PySequence>().is_err() {
+        return Err(PyTypeError::new_err(
+            "expected bytes or a sequence of byte values",
+        ));
+    }
     let length = data.len()?;
-    if length > max_bytes {
-        return Err(raise_with(
+    if length > cap {
+        return Err(exceeded());
+    }
+    snapshot_bytes(py, data, length, cap, deadline, exceeded)
+}
+
+// An iterator may yield more bytes than its length reports. Bound both
+// the initial allocation and every subsequent growth before releasing the GIL.
+fn snapshot_bytes(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    length: usize,
+    cap: usize,
+    deadline: Option<Instant>,
+    exceeded: impl Fn() -> PyErr,
+) -> PyResult<InputBytes> {
+    let mut bytes = Vec::with_capacity(length.min(65536));
+    for byte in data.try_iter()? {
+        check_snapshot(py, deadline)?;
+        if bytes.len() == cap {
+            return Err(exceeded());
+        }
+        if bytes.len() == bytes.capacity() {
+            let growth = bytes.len().max(8).min(cap - bytes.len());
+            bytes.try_reserve_exact(growth).map_err(|_| exceeded())?;
+        }
+        bytes.push(byte?.extract::<u8>()?);
+    }
+    check_snapshot(py, deadline)?;
+    Ok(InputBytes::Snapshot(bytes))
+}
+
+fn check_snapshot(py: Python<'_>, deadline: Option<Instant>) -> PyResult<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(raise(
             py,
-            &exceptions(py).limit_exceeded,
-            format!("the certificate is larger than the {max_bytes}-byte cap"),
-            |value| value.setattr("limit", max_bytes),
+            &exceptions(py).timeout,
+            "the deadline passed while copying the input".to_string(),
         ));
     }
-    let bytes = data.extract::<Vec<u8>>()?;
-    if bytes.len() > max_bytes {
-        return Err(raise_with(
-            py,
-            &exceptions(py).limit_exceeded,
-            format!("the certificate is larger than the {max_bytes}-byte cap"),
-            |value| value.setattr("limit", max_bytes),
-        ));
-    }
-    Ok(bytes)
+    py.check_signals()
 }
 
 fn envelope_bytes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     memory_limit: Option<usize>,
-) -> PyResult<Vec<u8>> {
-    let length = data.len()?;
-    if let Some(limit) = memory_limit {
-        let estimate = length
-            .saturating_mul(32)
-            .saturating_add(std::mem::size_of::<ResultEnvelope>());
-        if estimate > limit {
-            return Err(raise(
+    deadline: Option<Instant>,
+) -> PyResult<InputBytes> {
+    checked_bytes(
+        py,
+        data,
+        memory_limit.unwrap_or(usize::MAX),
+        deadline,
+        || {
+            raise(
                 py,
                 &exceptions(py).memory_limit,
                 "the computation record passed its memory limit before decoding".to_string(),
-            ));
-        }
-    }
-    let bytes = data.extract::<Vec<u8>>()?;
-    if let Some(limit) = memory_limit {
-        let estimate = bytes
-            .len()
-            .saturating_mul(32)
-            .saturating_add(std::mem::size_of::<ResultEnvelope>());
-        if estimate > limit {
-            return Err(raise(
-                py,
-                &exceptions(py).memory_limit,
-                "the computation record passed its memory limit before decoding".to_string(),
-            ));
-        }
-    }
-    Ok(bytes)
+            )
+        },
+    )
 }
 
-fn verified_to_python(py: Python<'_>, verified: verify::VerifiedGb) -> PyResult<PyVerified> {
-    let names: Vec<String> = (1..=verified.nvars())
-        .map(|index| format!("x{index}"))
-        .collect();
-    let ring =
-        PolynomialRing::prime_field(verified.modulus(), names).map_err(|e| of_ring(py, e))?;
-    let read = |polynomials: &[verify::Poly]| -> PyResult<Vec<Polynomial<PrimeField>>> {
-        polynomials
-            .iter()
-            .map(|f| {
-                let terms: Vec<(u64, Vec<u16>)> = f
-                    .terms()
-                    .iter()
-                    .map(|term| {
-                        let exps = term
-                            .mono()
-                            .exps()
-                            .iter()
-                            .map(|&exp| u16::try_from(exp))
-                            .collect::<Result<Vec<u16>, _>>()
-                            .map_err(|_| {
-                                raise(
-                                    py,
-                                    &exceptions(py).limit_exceeded,
-                                    format!(
-                                        "the certificate holds an exponent above {MAX_EXPONENT}"
-                                    ),
-                                )
-                            })?;
-                        Ok((term.coeff(), exps))
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                ring.polynomial(terms).map_err(|e| of_ring(py, e))
-            })
-            .collect()
-    };
-    Ok(PyVerified {
-        modulus: verified.modulus(),
-        nvars: verified.nvars(),
-        input: read(verified.input())?,
-        basis: read(verified.basis())?,
+enum ImportError {
+    Record(EnvelopeError),
+    Ring(RingError),
+    Basis(BasisError),
+}
+
+type RationalImport = (Ideal<Rationals>, GroebnerBasis<Rationals>, u64, bool);
+
+fn import_prime(
+    verified: verify::VerifiedGb,
+    names: Option<&[String]>,
+    budget: Budget,
+) -> Result<(Ideal, GroebnerBasis), ImportError> {
+    let names = local_names(names, verified.nvars());
+    let ring = PolynomialRing::prime_field(verified.modulus(), names.as_ref())
+        .map_err(ImportError::Ring)?;
+    ring.import_verified(&verified, budget)
+        .map_err(ImportError::Basis)
+}
+
+fn import_rational(
+    verified: verify::VerifiedRationalGb,
+    names: Option<&[String]>,
+    budget: Budget,
+) -> Result<RationalImport, ImportError> {
+    let names = local_names(names, verified.nvars());
+    let ring = PolynomialRing::rationals(names.as_ref()).map_err(ImportError::Ring)?;
+    let (input, basis) = ring
+        .import_verified(&verified, budget)
+        .map_err(ImportError::Basis)?;
+    Ok((input, basis, verified.prime(), verified.is_affine()))
+}
+
+fn local_names(names: Option<&[String]>, nvars: usize) -> std::borrow::Cow<'_, [String]> {
+    match names {
+        Some(names) => std::borrow::Cow::Borrowed(names),
+        None => std::borrow::Cow::Owned((1..=nvars).map(|index| format!("x{index}")).collect()),
+    }
+}
+
+type Import<T, U> = fn(T, Option<&[String]>, Budget) -> Result<U, ImportError>;
+
+fn verify_and_import<T, U: Send>(
+    py: Python<'_>,
+    mut caps: verify::Limits,
+    record: Option<(&ResultEnvelope, Option<usize>)>,
+    verify: impl FnOnce(&verify::Limits, Budget) -> Result<T, EnvelopeError> + Send,
+    import: Import<T, U>,
+) -> PyResult<U> {
+    let cancellation = CancellationToken::new();
+    caps.cancellation = Some(cancellation.shared_flag());
+    let budget = Budget::new().cancellation(cancellation.clone());
+    run_with_signals(py, &cancellation, move || {
+        let memory = record.and_then(|(_, memory)| memory);
+        let mut budget = budget;
+        if let Some(limit) = memory {
+            budget = budget.memory_limit(limit);
+        }
+        let verified = verify(&caps, budget.clone()).map_err(ImportError::Record)?;
+        if let Some((envelope, Some(limit))) = record {
+            budget = budget.memory_limit(limit.saturating_sub(envelope.estimated_heap_bytes()));
+        }
+        let budget = snapshot_budget(budget, None, None, caps.deadline);
+        import(
+            verified,
+            record.map(|(envelope, _)| envelope.variables()),
+            budget,
+        )
+    })?
+    .map_err(|error| match error {
+        ImportError::Record(error) => of_envelope(py, error),
+        ImportError::Ring(error) => of_ring(py, error),
+        ImportError::Basis(error) => of_basis(py, error),
     })
+}
+
+fn verify_bytes<T, U: Send>(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    limits: verify::Limits,
+    verify: fn(&[u8], &verify::Limits) -> Result<T, VerifyError>,
+    import: Import<T, U>,
+) -> PyResult<U> {
+    let cap = limits.max_bytes;
+    let data = checked_bytes(py, data, cap, limits.deadline, || {
+        raise_cap(
+            py,
+            format!("the certificate is larger than the {cap}-byte cap"),
+            verify::Cap::Bytes,
+            cap,
+        )
+    })?;
+    verify_and_import(
+        py,
+        limits,
+        None,
+        move |caps, _| verify(&data, caps).map_err(EnvelopeError::Verification),
+        import,
+    )
 }
 
 /// Check certificate bytes with the independent verifier.
@@ -3652,23 +4232,55 @@ fn verify_certificate(
     max_intermediate_bytes: Option<usize>,
     max_live_bytes: Option<usize>,
 ) -> PyResult<PyVerified> {
-    let mut limits = verification_limits(
+    let limits = verification_limits(
         timeout,
         max_bytes,
         max_work_units,
         max_intermediate_bytes,
         max_live_bytes,
     )?;
-    let data = certificate_bytes(py, data, limits.max_bytes)?;
-    let cancellation = CancellationToken::new();
-    limits.cancellation = Some(cancellation.shared_flag());
-    let verified = run_with_signals(
+    let data = verify_bytes(py, data, limits, verify::verify_with_limits, import_prime)?;
+    PyVerified::wrap(py, data)
+}
+
+/// Check `sylv-gb-cert-v3` bytes with the isolated verifier.
+///
+/// Acceptance establishes that the input list in the bytes and the basis
+/// generate the same ideal of the rational polynomial ring, and that the
+/// basis is the reduced Gröbner basis of that ideal under grevlex. The
+/// input list is the one in the certificate, so the caller compares it
+/// with its own list. `timeout` is seconds. The other keywords replace the
+/// matching default resource caps. Exhaustion says nothing about the
+/// certificate. `sylvester.verify` does not read v3 bytes.
+#[pyfunction(name = "verify_rational")]
+#[pyo3(signature = (data, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None))]
+#[pyo3(
+    text_signature = "(data, *, timeout=None, max_bytes=None, max_work_units=None, max_intermediate_bytes=None, max_live_bytes=None)"
+)]
+fn verify_rational_certificate(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    timeout: Option<f64>,
+    max_bytes: Option<usize>,
+    max_work_units: Option<u64>,
+    max_intermediate_bytes: Option<usize>,
+    max_live_bytes: Option<usize>,
+) -> PyResult<PyVerifiedRational> {
+    let limits = verification_limits(
+        timeout,
+        max_bytes,
+        max_work_units,
+        max_intermediate_bytes,
+        max_live_bytes,
+    )?;
+    let data = verify_bytes(
         py,
-        || cancellation.cancel(),
-        move || verify::verify_with_limits(&data, &limits),
-    )?
-    .map_err(|error| of_verify(py, error))?;
-    verified_to_python(py, verified)
+        data,
+        limits,
+        verify::verify_rational_with_limits,
+        import_rational,
+    )?;
+    PyVerifiedRational::wrap(py, data)
 }
 
 fn add_exception_classes(m: &Bound<'_, PyModule>, classes: &Exceptions) -> PyResult<()> {
@@ -3678,12 +4290,14 @@ fn add_exception_classes(m: &Bound<'_, PyModule>, classes: &Exceptions) -> PyRes
         ("RingError", &classes.ring),
         ("ParseError", &classes.parse),
         ("BasisError", &classes.basis),
+        ("RecordError", &classes.record),
         ("CertificateInvalid", &classes.certificate_invalid),
         ("BudgetExhausted", &classes.budget_exhausted),
         ("Timeout", &classes.timeout),
         ("MemoryLimitExceeded", &classes.memory_limit),
         ("LimitExceeded", &classes.limit_exceeded),
         ("InternalDefect", &classes.internal_defect),
+        ("Inconclusive", &classes.inconclusive),
     ] {
         m.add(name, class.bind(py))?;
     }
@@ -3706,9 +4320,10 @@ fn add_ring_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn add_quotient_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyRationalEqualityCheck>()?;
+    m.add_class::<PyEqualityCheck>()?;
     m.add_class::<PyFiniteQuotient>()?;
     m.add_class::<PyMultiplicationMatrix>()?;
+    m.add_class::<PyParametrization>()?;
     m.add_class::<PyUnivariatePolynomial>()?;
     Ok(())
 }
@@ -3716,6 +4331,8 @@ fn add_quotient_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
 fn add_result_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyResultEnvelope>()?;
     m.add_class::<PyCertified>()?;
+    m.add_class::<PyCertifiedRational>()?;
+    m.add_class::<PyVerifiedRational>()?;
     m.add_class::<PyHilbertSeries>()?;
     m.add_class::<PyComputeReport>()?;
     m.add_class::<PyVerified>()?;
@@ -3735,5 +4352,6 @@ fn sylvester_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     add_value_classes(m)?;
     m.add_function(wrap_pyfunction!(verify_certificate, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rational_certificate, m)?)?;
     Ok(())
 }

@@ -1,8 +1,7 @@
 //! Division traces over the final basis (contract section 4.5).
 
 use crate::certificate::CertifyError;
-use crate::poly::{Monomial, Polynomial};
-use crate::ring::PrimeOps;
+use crate::poly::{Monomial, Polynomial, Term};
 
 use super::WriterBudget;
 
@@ -37,10 +36,10 @@ pub(super) struct Step {
 pub(super) fn divide(
     f: &Polynomial,
     basis: &[Polynomial],
-    ops: &PrimeOps,
     budget: &WriterBudget,
 ) -> Result<Option<Vec<Step>>, CertifyError> {
     let mut residual = f.clone();
+    let mut scratch = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
     let mut count = 0usize;
     while let Some(lead) = residual.lt().cloned() {
@@ -64,13 +63,17 @@ pub(super) fn divide(
         let Some((index, mono)) = reducer else {
             return Ok(None);
         };
-        residual = residual.sub_scaled(&basis[index], &lead.coeff, &mono, ops);
+        let term = Term {
+            mono,
+            coeff: lead.coeff,
+        };
+        residual.cancel_term(residual.terms.len() - 1, &basis[index], &term, &mut scratch)?;
         debug_assert!(
             residual.lm().is_none_or(|lm| *lm < lead.mono),
             "a division step must lower the leading monomial"
         );
         steps.push(Step {
-            mono,
+            mono: term.mono,
             element: index as u32,
         });
     }

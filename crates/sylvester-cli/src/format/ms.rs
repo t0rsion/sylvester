@@ -22,30 +22,38 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
         .lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty());
-    let Some((_, variables)) = lines.next() else {
+    let Some((index, first)) = lines.next() else {
         return Err(format!("{origin} is empty"));
     };
-    let names: Vec<String> = variables
-        .split(',')
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if names.is_empty() {
-        return Err(format!("{origin} line 1: the variable list is empty"));
-    }
-    let Some((index, characteristic)) = lines.next() else {
-        return Err(format!("{origin} names no characteristic"));
-    };
-    let characteristic = characteristic.trim();
-    let domain = match characteristic.parse::<u64>() {
-        Ok(0) => DomainClaim::Rationals,
-        Ok(modulus) => DomainClaim::Prime(modulus),
-        Err(_) => {
-            return Err(format!(
+    // A variable name starts with a letter or an underscore.
+    let (names, characteristic) = if index > 0
+        && let Ok(characteristic) = first.trim().parse::<u64>()
+    {
+        (Vec::new(), characteristic)
+    } else {
+        let names: Vec<String> = first
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            return Err(format!("{origin} line 1: the variable list is empty"));
+        }
+        let Some((index, characteristic)) = lines.next() else {
+            return Err(format!("{origin} names no characteristic"));
+        };
+        let characteristic = characteristic.trim();
+        let characteristic = characteristic.parse::<u64>().map_err(|_| {
+            format!(
                 "{origin} line {}: \"{characteristic}\" is not a characteristic",
                 index + 1
-            ));
-        }
+            )
+        })?;
+        (names, characteristic)
+    };
+    let domain = match characteristic {
+        0 => DomainClaim::Rationals,
+        modulus => DomainClaim::Prime(modulus),
     };
     let body: String = lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n");
     let expressions: Vec<String> = body
@@ -60,27 +68,27 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
         domain: Some(domain),
         nvars: Some(nvars),
         body: Body::Expressions(expressions),
-        record: None,
     })
 }
 
 /// Write an `ms` source.
-pub fn write(header: &Header<'_>, polynomials: &[Rendered], out: &mut dyn Write) -> io::Result<()> {
+pub fn write(
+    header: &Header<'_>,
+    polynomials: impl ExactSizeIterator<Item = Rendered>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     writeln!(out, "{}", header.names.join(","))?;
     match header.domain {
         DomainClaim::Prime(modulus) => writeln!(out, "{modulus}")?,
         DomainClaim::Rationals => writeln!(out, "0")?,
     }
-    for (index, polynomial) in polynomials.iter().enumerate() {
-        let separator = if index + 1 == polynomials.len() {
-            ""
-        } else {
-            ","
-        };
+    let count = polynomials.len();
+    for (index, polynomial) in polynomials.enumerate() {
+        let separator = if index + 1 == count { "" } else { "," };
         writeln!(
             out,
             "{}{separator}",
-            compact_expression(polynomial, header.names)
+            compact_expression(&polynomial, header.names)
         )?;
     }
     Ok(())

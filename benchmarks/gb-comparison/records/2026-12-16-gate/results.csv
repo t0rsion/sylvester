@@ -1,0 +1,9 @@
+instance,tool,config,median_seconds,runs,spread_min_s,spread_max_s,basis_size,cert_bytes,verify_seconds,peak_rss_kb,status
+cyclic-7,msolve,-,0.150547,4,0.131154,0.187717,209,,,6300,OK
+cyclic-7,sylvester-f4,default,0.091444,3,,,209,,,7652,OK
+katsura-9,msolve,-,0.449533,3,0.433294,0.490879,272,,,7840,OK
+katsura-9,sylvester-f4,default,0.277315,3,,,272,,,13248,OK
+eco-9,msolve,-,0.024326,20,0.021343,0.032491,106,,,4440,OK
+eco-9,sylvester-f4,default,0.016507,3,,,106,,,4708,OK
+noon-6,msolve,-,0.022617,20,0.019959,0.049929,187,,,5052,OK
+noon-6,sylvester-f4,default,0.020249,3,,,187,,,5228,OK
