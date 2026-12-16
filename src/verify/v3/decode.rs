@@ -667,6 +667,16 @@ pub(super) struct Sections {
     pub(super) input: Vec<QPoly>,
     pub(super) basis: Vec<QPoly>,
     pub(super) auxiliary: Vec<QPoly>,
+    auxiliary_bytes: usize,
+}
+
+impl Sections {
+    /// The public result retains only the input and basis.
+    pub(super) fn into_lists(self, meter: &mut Meter) -> (Vec<QPoly>, Vec<QPoly>) {
+        drop(self.auxiliary);
+        meter.release_live(self.auxiliary_bytes);
+        (self.input, self.basis)
+    }
 }
 
 /// Decode the pool, the input, and the basis, then check that every pool
@@ -724,6 +734,7 @@ fn decode_lists(
         Location::Basis,
     )?;
     decoder.meter.poll()?;
+    let before = decoder.meter.live();
     let auxiliary = if header.kind == 1 {
         decoder.polys(
             &mut Reader::new(bytes, header.sections[3]),
@@ -739,5 +750,6 @@ fn decode_lists(
         input,
         basis,
         auxiliary,
+        auxiliary_bytes: decoder.meter.live() - before,
     })
 }

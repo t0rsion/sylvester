@@ -14,11 +14,15 @@ The families are:
 - `eco-8` through `eco-11`;
 - `noon-3` through `noon-6`.
 
-`REPORT.md` is the current record. `results.csv` contains its scalar cells.
-`results.json.zst` contains commands, counters, and complete bases. Frozen
-records stay under `records/`.
+The [F4 gate](records/2026-12-16-gate/REPORT.md) compares one-thread
+in-process times. The [CLI comparison](records/2026-12-13-cli/REPORT.md)
+includes startup and output. The [paired timings](records/2026-12-13-paired/REPORT.md)
+compare two Sylvester builds.
 
-The current record contains 228 cells. It remeasures 116 targets: every
+The September [comparison](REPORT.md) has scalar cells in `results.csv`
+and commands, counters, and complete bases in `results.json.zst`.
+
+That record contains 228 cells. It remeasures 116 targets: every
 sylvester cell and the four msolve gate cells. It reuses 112 external cells
 from the frozen 2026-08-19 record. `results.json.zst` records this provenance
 in `_meta`. The gate values in `REPORT.md` come from the clean eight-cell
@@ -217,8 +221,8 @@ Rebuild it after an msolve update. The `core_msolve` signature changes across
 releases.
 
 Five rows per instance, from one runner binary. The runner takes one mode:
-`f4`, `classic`, `certified`, `f4-certified`, or `rational`
-(see "Rational protocol"), and a thread count.
+`f4`, `classic`, `certified`, `f4-certified`, `rational`, or `rational-certified`,
+and a thread count. The main comparison omits `rational-certified`.
 `f4/default` and `classic/default` are the raw one-thread configurations,
 and the gate in docs/f4-design.md section 14 applies to `f4/default`.
 `f4/threads8` is `f4` on 8 threads. `classic/certified` runs

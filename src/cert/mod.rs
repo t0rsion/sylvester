@@ -25,11 +25,19 @@ pub(crate) mod v3;
 
 use crate::certificate::{CertifyError, EmitterFault, Place};
 use crate::compute::{ComputeError, ComputeLimits};
-use crate::poly::{Polynomial, Term};
+use crate::poly::{ExponentOverflow, Polynomial, Term, heap_exps_bytes, polynomial_bytes};
 use crate::ring::PolynomialRing;
 
 use origin::Origin;
 use represent::{membership_representations, spair_representations};
+
+impl From<ExponentOverflow> for CertifyError {
+    fn from(_: ExponentOverflow) -> Self {
+        Self::Engine(ComputeError::ExponentLimit {
+            limit: crate::compute::DEGREE_LIMIT,
+        })
+    }
+}
 
 /// The limits one emission runs under.
 ///
@@ -43,8 +51,8 @@ use represent::{membership_representations, spair_representations};
 /// An exhausted budget here is [`CertifyError::WriterExhausted`]. The
 /// writer stopped; the engine did not.
 ///
-/// One term costs its own size, one exponent per variable, and the heap
-/// bytes of its coefficient. One polynomial costs the header as well,
+/// Each stored term costs a slot plus any heap storage for exponents
+/// and coefficients. One polynomial costs the header as well,
 /// because a basis of n elements carries n cofactors per S-pair and most
 /// of them are zero.
 pub(crate) struct WriterBudget {
@@ -59,7 +67,7 @@ impl WriterBudget {
         WriterBudget {
             limits: limits.clone(),
             poly_bytes: size_of::<Polynomial>(),
-            term_bytes: size_of::<Term>() + nvars * size_of::<u16>(),
+            term_bytes: size_of::<Term>() + heap_exps_bytes(nvars),
             held: 0,
         }
     }
@@ -111,9 +119,7 @@ impl WriterBudget {
 
     /// Charge one list of polynomials to the budget.
     pub(crate) fn hold_polys(&mut self, polys: &[Polynomial]) -> Result<(), CertifyError> {
-        let terms = polys.iter().map(|poly| poly.terms.len()).sum();
-        let coefficients: usize = polys.iter().map(|poly| poly.coefficient_bytes()).sum();
-        self.hold_bytes(self.bytes(polys.len(), terms).saturating_add(coefficients))
+        self.hold_bytes(polynomial_bytes(polys, polys.len()))
     }
 
     /// Charge a raw byte count to the budget, and return an error if the

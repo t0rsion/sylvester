@@ -40,15 +40,7 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
                 if names.is_some() {
                     return Err(format!("{at}: the source names its variables twice"));
                 }
-                let read: Vec<String> = value
-                    .split([',', ' ', '\t'])
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                if read.is_empty() {
-                    return Err(format!("{at}: the variable list is empty"));
-                }
-                names = Some(read);
+                names = Some(variable_names(value, &at)?);
             }
             "modulus" => {
                 if modulus.is_some() {
@@ -87,19 +79,34 @@ pub fn read(origin: &str, text: &str) -> Result<Reading, String> {
         domain,
         nvars,
         body: Body::Expressions(expressions),
-        record: None,
     })
 }
 
+fn variable_names(value: &str, at: &str) -> Result<Vec<String>, String> {
+    let read: Vec<String> = value
+        .split([',', ' ', '\t'])
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if read.is_empty() && !value.is_empty() {
+        return Err(format!("{at}: the variable list is empty"));
+    }
+    Ok(read)
+}
+
 /// Write a `text` source.
-pub fn write(header: &Header<'_>, polynomials: &[Rendered], out: &mut dyn Write) -> io::Result<()> {
+pub fn write(
+    header: &Header<'_>,
+    polynomials: impl ExactSizeIterator<Item = Rendered>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     writeln!(out, "# vars: {}", header.names.join(", "))?;
     match header.domain {
         DomainClaim::Prime(modulus) => writeln!(out, "# modulus: {modulus}")?,
         DomainClaim::Rationals => writeln!(out, "# coefficients: rationals")?,
     }
     for polynomial in polynomials {
-        writeln!(out, "{}", expression(polynomial, header.names))?;
+        writeln!(out, "{}", expression(&polynomial, header.names))?;
     }
     Ok(())
 }

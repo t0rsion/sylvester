@@ -12,10 +12,12 @@
 //! ideal, and the basis is the reduced Gröbner basis of that ideal under
 //! grevlex.
 
+mod import;
+
 use std::fmt;
 
 use crate::compute::ComputeError;
-use crate::ideal::GroebnerBasis;
+use crate::ideal::{GroebnerBasis, Ideal};
 use crate::verify::VerifyError;
 
 /// A basis with the certificate the verifier accepted for it.
@@ -25,13 +27,23 @@ use crate::verify::VerifyError;
 /// value the verifier checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertifiedGroebnerBasis {
+    input: Ideal,
     basis: GroebnerBasis,
     certificate: Vec<u8>,
 }
 
 impl CertifiedGroebnerBasis {
-    pub(crate) fn new(basis: GroebnerBasis, certificate: Vec<u8>) -> Self {
-        CertifiedGroebnerBasis { basis, certificate }
+    pub(crate) fn new(input: Ideal, basis: GroebnerBasis, certificate: Vec<u8>) -> Self {
+        CertifiedGroebnerBasis {
+            input,
+            basis,
+            certificate,
+        }
+    }
+
+    /// The input generators matched to the accepted certificate, in order.
+    pub fn input(&self) -> &Ideal {
+        &self.input
     }
 
     /// The reduced Gröbner basis the certificate carries.

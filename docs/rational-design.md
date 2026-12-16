@@ -2,152 +2,76 @@
 
 ## Implementation notes
 
-The implementation follows this design. The notes below record deviations
-that affect the public surface or implementation limits.
+The [architecture guide](architecture.md) traces ownership, retries, and
+trust boundaries across the library, verifiers, CLI, and Python bindings.
 
-**Prime-field domain.** The public types
-`PolynomialRing<D>`, `Polynomial<D>`, `Ideal<D>`, and `GroebnerBasis<D>`
-all default to `D = PrimeField`, and `PolynomialRing` gained a content
-`Hash` next to its content `PartialEq`. `RingError::ZeroDenominator` and
-`RingError::CoefficientNotInvertible` are defined before
-`Rationals` itself, because `Coefficient::normalized` needs both before
-any domain reads a fraction. The implementation also seals `DomainOps` and
-`Domain`, so a caller cannot write a third implementation of either trait
-even indirectly; the debug assertion in
-`Polynomial::from_sorted_terms` is narrower than a full invariant check,
-verifying the variable count and the strictly ascending order of the
-terms and nothing about zero coefficients, which the domain's own
-zero-is-`None` convention already rules out by construction.
+**Coefficient domains.** `PolynomialRing<D>`, `Polynomial<D>`, `Ideal<D>`,
+and `GroebnerBasis<D>` default to `D = PrimeField`. The crate seals both
+`Domain` and `DomainOps`. The parser accepts fractions in both domains and
+uses `BigInt` before conversion. A zero denominator produces
+`ParseError::ZeroDenominator` with its position in the input.
 
-**Rational domain.** The parser is generic
-over `D` and reads the `a/b` production of section 2.4 in both domains,
-and `ParseError::ZeroDenominator` carries a `position` field like every
-other `ParseError` variant. `Rationals` is declared in `src/ring.rs`, next to
-`PrimeField`, rather than in `src/ring/rational.rs`, which holds
-`RationalOps` and the arithmetic alone. Prime-field parsing also routes
-every coefficient through `BigInt` first, the conversion the rational
-domain needs anyway, rather than keeping a separate machine-integer path.
-
-**Limits and budgets.** `ComputeLimits`
-and `groebner_basis_with_limits` stay crate-private, as section 3.8
-specifies; `Budget` is the public type, and `ComputeOptions::budget` takes it
-directly. Cancellation
-gains no representation in any public error type, not even indirectly. A
-cancelled run reports `ComputeError::Timeout`, the same value an
-exhausted deadline reports, since both say the same thing to a caller:
-the run stopped before it produced a basis.
+**Limits.** The public `Budget` carries a timeout, a memory limit, and
+a cancellation token. Nested calls share an absolute deadline through
+the private `ComputeLimits`. Both cancellation and deadline exhaustion
+surface as `ComputeError::Timeout` during basis computation.
 
 **Normal form and the checked basis.**
-`GroebnerBasis::normal_form` and `GroebnerBasis::contains` both take a
-`Budget`; `GroebnerBasis::from_polynomials` is one method per domain,
-reached by turbofish (`GroebnerBasis::<PrimeField>::from_polynomials`,
-`GroebnerBasis::<Rationals>::from_polynomials`); `NormalFormError` and
-`BasisError` carry the variants section 5 lists. `Monomial::checked_mul`
-and `Polynomial::sub_scaled_checked` provide a path separate from the
-engines' own unchecked multiply, so the F4 and classic hot loops keep
-their `expect`. The Gröbner check inside
-`from_polynomials` divides every pair's S-polynomial, with no skip for a
-pair whose leading monomials are coprime. The engines' own Buchberger
-product criterion, which does skip such pairs, was removed from the
-engines during the initial repair because its interaction with signatures
-had no soundness argument (`KNOWN_ISSUES.md`); reusing it here, on a
-one-shot check rather than a hot loop, was judged not worth reopening
-that question.
+`GroebnerBasis::normal_form` and `GroebnerBasis::contains` take a `Budget`.
+Each domain has its own `GroebnerBasis::from_polynomials` constructor.
+Section 5 lists the variants of `NormalFormError` and `BasisError`.
+`Monomial::checked_mul`,
+`Polynomial::scale_monomial_checked`, and `Polynomial::cancel_lead`
+provide checked paths for exponent growth. The constructor uses the
+checked S-polynomial and division paths. Engine hot loops keep unchecked
+products where their degree bounds prove that the products fit. The
+ordered Buchberger check skips coprime pairs and pairs covered by the
+strict-chain criterion. Over `Q`, the fraction-free check can also skip
+equal-lcm pairs as described in section 3.7. F4's pair manager applies the product,
+M, F, and B criteria. Classic F5 applies signature and syzygy criteria.
 
-**Multimodular engine.** `RationalOptions` and
-`RationalStop` are public; `Ideal::<Rationals>::groebner_basis` and
-`groebner_basis_with_report` exist; `ComputeError::PrimesExhausted` and
-`ComputeReport::{modular, modular_concurrency}` provide the specified
-reports. The CRT accumulator of section 3.4 is keyed by a `BTreeMap`,
-not a hash map, so folding a run walks its monomials in a fixed order
-with no separate sort before a candidate is built; a discarded run (one
-folded into a category that later loses prevalence) keeps the sequence
-position it was consumed at instead of being renumbered, so the counters
-of section 4.2 read directly off the retained list; and the driver's
-concurrency is `std::thread::scope`, not a rayon pool, because each prime
-run already forces its own inner thread count to 1, leaving the driver to
-join a bounded, already-spawned set of threads rather than schedule a
-task graph. The installed msolve
-0.10.1 does emit a lifted rational basis with `-g 2` over a `0`
-characteristic line. One
-limit is narrower than section 3.8: the driver starts at most 256 prime
-runs at once, whatever `ComputeOptions::threads` says, and
-`ComputeReport::modular_concurrency` reports the largest number it
-started rather than the number the caller asked for.
+**Multimodular engine.** The driver keeps all consumed runs in prime
+order, even when their category loses the vote. It starts at most 256
+prime runs at once. Each prime uses one engine thread.
+`ComputeReport::modular_concurrency` reports the largest number of
+concurrent prime runs the driver started.
 
-**Hilbert series.** `HilbertSeries`, `HilbertError`,
-`GroebnerBasis::{hilbert_series, krull_dimension, is_homogeneous}`, and
-`Ideal::has_homogeneous_generators` all carry the signatures of section
-6.1. There is no method returning the affine Hilbert
-function `H(d)` itself, only the series coefficients that are its first
-difference, since section 6.1 already states the two are not equal and a
-second method inviting the reader to conflate them was judged to work
-against that statement rather than for it. The Singular reference values
-the tests compare against are committed as source constants, not as a
-separate fixture file, because the set is small and fixed. The recursion
-of section 6.2 runs on a heap allocated worklist, not on the calling
-stack: the colon branch reaches one node per unit of the degree sum, and
-the basis `[x^65535*y, z]` reaches 65,535 of them, which the calling
-stack does not hold. The budget charges the worklist and every dense
-coefficient vector before it is allocated.
+**Hilbert series.** Section 6.1 gives the API. The series coefficients
+give the first differences of the affine Hilbert function. The worklist
+in section 6.2 computes the numerator, Krull dimension, and multiplicity
+together. The tests compare these values with Singular and with
+inclusion-exclusion on small monomial ideals.
 
-**CLI.** The command line interface provides eight subcommands (`gb`/`basis`,
-`certify`, `normal-form`/`nf`, `member`, `hilbert`, `dim`, `quotient`,
-`verify`), four formats (`ms`, `syl`, `text`, `json`), `.sylq` as a
-`syl`-format extension for a rational instance, and the seven exit codes of
-section 8.4. JSON stores a `sylv-result-v1` computation record. The
-`quotient` command inspects finite-dimensional quotient algebras and writes
-labeled text. `--certificate` implies `--certified`. This design first made
-`--certified` on a rational ring a usage error (exit 2). It now runs the
-certified path of `docs/certificate-v3.md`. `--report`
-together with `--certified` is also a usage error, since the certified
-path's single timed call has no separate counters to report. `--report`
-alone writes counters to standard error, so a basis on standard output
-stays parseable by the next tool in a pipeline. Over `Q`, `hilbert` and
-`dim` write an `# established:` comment and one line of what it means above
-the value, as required by the output schema of section 8.2,
-because the value is of the ideal the lifted basis generates and the
-schema alone would read as a fact about the input ideal. A basis the
-command reads with `--from-basis` carries no lift, so it carries no
-comment either.
+**CLI.** The commands are `gb` (alias `basis`), `certify`, `normal-form`
+(alias `nf`), `member`, `hilbert`, `dim`, `quotient`, `verify`, and `lean`.
+The first two can write a [computation record](result-format.md).
+The five queries support [JSON reports](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-cli/README.md#json-query-reports).
+The `lean` command turns a saved record into [Lean source](lean-receipts.md).
 
-**Python.** Every exception class carries two
-bases, `sylvester.SylvesterError` and the matching standard exception
-(`ValueError` for bad input, `RuntimeError` for an exhausted budget or a
-defect), exactly as section 9.3 specifies. pyo3 is pinned to `=0.23.5`,
-built and tested against Python 3.14 through the `abi3-py310`
-wheel, so the pin does not narrow which interpreter runs the tests. One
-deviation: `num-bigint` and `num-rational` are direct dependencies of
-`sylvester-py` itself, not only pyo3 features, because the binding
-converts a `BigRational` coefficient by hand at the Python boundary
-rather than relying on a pyo3 conversion alone. `__contains__` is not
-implemented, so the sequence protocol's `in` iterates and
-compares polynomials by value, the same fallback Python gives any
-sequence that defines no `__contains__` of its own.
+`--certificate` implies `--certified`. Over `Q` certification uses the
+[version 3 verifier](certificate-v3.md). `--report` writes counters to
+standard error and conflicts with `--certified`. Queries on a fresh
+rational lift report what the lift established. Queries on a supplied
+basis ignore saved provenance. With `--check-equality` they compare
+the basis with the original generators in the record. With
+`--verify-certificate` they verify the attachment and match both lists.
 
-**Benchmark harness.** Rational input files use the
-`.sylq` extension and an instance name suffixed `-q` (`cyclic-4-q`, and
-so on), which `GBBENCH_INSTANCES` matches the same way it matches a
-prime-field instance name. msolve's content-cleared normalization
-(denominators cleared, then the integer coefficients divided by their
-gcd, not forced monic) is documented rather than assumed; `canon.py`'s
-`monic_q` step is what makes every tool's output comparable regardless of
-which normalization each one starts from.
+**Python.** The binding uses pyo3 `=0.23.5` and `abi3-py310`. It depends
+directly on `num-bigint` and `num-rational` to convert exact fractions.
+Section 9 describes Python exceptions and the difference between sequence
+membership and ideal membership.
 
-The F4 engine of `docs/f4-design.md` does not change in its algebra or
-its matrix kernel, and neither does what it computes over a prime field:
-reduced Gröbner bases under grevlex, named `grevlex-v1`. What changes is
-what can be given to it, what can be asked of the result, and its control
-plane (section 2.2). Backward compatibility is not a goal.
+**Benchmark harness.** Rational comparison inputs use names such as
+`cyclic-4-q.sylq`. The `GBBENCH_INSTANCES` filter takes the instance
+name without the extension. msolve clears denominators and divides out
+integer content. The comparison uses `monic_q` in `canon.py` to make
+each polynomial monic before comparing bases.
 
-Over a prime field this crate returns either an engine claim or a value
-an isolated verifier accepted. Over the rationals it returns the result
-of a heuristic modular computation, which no isolated verifier has
-checked, and section 4 says why. A rational result that carries a
-`sylv-gb-cert-v3` certificate is certified only once the verifier accepts
-that certificate, and
-`docs/certificate-v3.md` states that contract. Every other rational result
-is weaker than every prime-field certified result, and the types say so.
+The [F4 engine](f4-design.md) runs over a prime field. Over `Q`, the
+multimodular driver uses prime-field bases to propose a candidate. Its
+stopping rules establish at most containment of the input ideal. An exact
+library check or an accepted [v3 certificate](certificate-v3.md) can
+establish equality. Neither verifies the driver's decisions.
 
 ## 1. Goals, scope, and the gate
 
@@ -164,70 +88,54 @@ is weaker than every prime-field certified result, and the types say so.
    brings.
 4. The Hilbert series of the quotient by the leading monomial ideal, and
    the Krull dimension read off it.
-5. `sylv`, a command line binary in a new crate, over four formats, finite
-   quotient operations, and the certificate files.
-6. `sylvester`, a Python package in a new crate, built with pyo3 and
-   maturin.
+5. The `sylv` CLI for computation, saved results, certificate verification,
+   and Lean export.
+6. The `sylvester` Python package, built with pyo3 and maturin.
 
 ### 1.2 The gate
 
-The design has a correctness gate and no speed gate.
+The rational comparison checks the full canonical basis, including
+coefficients. Section 11.4 lists the reference tools. The differential
+suite checks small systems against an exact Buchberger oracle over
+`BigRational`. A comparison at a fresh prime exercises larger systems
+but leaves the rational result heuristic.
 
-- Every rational cell of the comparison harness agrees with the reference
-  tools on the full canonical basis, coefficients included, not on basis
-  size or leading monomials. Section 11.4 makes a working rational
-  invocation for each tool a precondition of the gate rather than an
-  assumption.
-- The differential suite runs the rational path against an exact
-  Buchberger oracle over `BigRational` on small systems, and against a
-  fresh prime-field run modulo a prime the lift did not use on large
-  ones.
-- `cargo test` stays green, including `tests/known_defects.rs`, whose
-  assertions are never edited.
-- The prime-field path is unchanged in output: the committed golden
-  existing certificates still verify byte for byte after the coefficient
-  parameter lands.
-- The Python smoke suite and the CLI golden tests pass on the release
-  machine.
+The workspace suite includes the hand-checked prime-field regressions
+in `tests/known_defects.rs`, the certificate fixtures, and the CLI golden
+tests. The Python suite runs against the built extension.
 
-Rational timings are measured and recorded in
-`benchmarks/gb-comparison/REPORT.md` under the same protocol as the
-prime-field cells. They are reported, not gated. The ratios measure the
-pipeline this release runs. They are not a test of the learn-and-apply
-trace of section 3.9, which is later work and changes the per-prime cost.
-A gate against a pipeline missing that optimization either rewards a slow
-design or holds the release for out-of-scope work.
+The [release comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md) records
+rational timings under the same protocol as the prime-field cells.
+The speed gate applies only to the prime-field cells. The
+[paired timings](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-paired/REPORT.md)
+compare two Sylvester builds. The candidate includes the layout reuse
+of section 3.9 for eligible prime images.
 
 ### 1.3 Non-goals
 
-Not in this design: general monomial orders, elimination orders, FGLM, the
-radical, saturation, solving, coefficient fields other than `F_p` and
-`Q`, number fields, and modules. This design set certification over `Q`
-as a non-goal. Section 4 says what that cost and why a per-prime
-certificate is not certification. A later line added certification of a
-finished result, which `docs/certificate-v3.md` specifies. The learn-and-apply modular trace is later work.
+This design covers grevlex over a prime field or `Q`. It excludes
+elimination orders, FGLM, radical and saturation algorithms, general
+solving, number fields, and modules. The layout cache of section 3.9
+does not carry cofactor representations.
 
 ### 1.4 Reference implementations
 
-The rational design borrows from three systems. Every statement below is
-about one version, and the harness record carries the version, the
-invocation, and the source location for each claim it relies on
-(section 11.4). This document does not restate a mechanism it has not
-read.
+The table names the implementations that informed the design. The
+[benchmark report](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md) gives the
+versions used for each comparison.
 
 | system | what the design takes |
 |---|---|
 | Singular `modStd` (`modstd.lib`), 4.4.1 | the prevalence vote over leading monomial sets (section 3.3), Farey rational reconstruction, and the shape of the two exact tests over `Q` (section 3.7) |
-| msolve 0.10.1 | the pipeline shape: clear denominators, run many primes, CRT, reconstruct. Its learn-and-apply trace is deferred (section 3.9) |
+| msolve 0.10.1 | the pipeline shape: clear denominators, run many primes, CRT, and reconstruct. Its coefficient and cofactor traces are outside this design |
 | Groebner.jl 0.10.3 | the shape of a confirmation step against a prime the lift did not use, in a deterministic form (section 3.7) |
 
 For general inhomogeneous input, none of the three proves its rational
 output in its default mode. Singular's `modStd` and Groebner.jl's
 `certify=true` document a guarantee for homogeneous input under their own
-hypotheses. This design implements neither homogeneous verification nor any
-other proof over `Q`. Section 4 states the crate's own position. A later
-line added homogeneous and affine certification of a finished result in
-`docs/certificate-v3.md`.
+hypotheses. Section 4 explains why a per-prime certificate cannot certify
+a lift. Sylvester can certify a finished rational basis for homogeneous
+and affine input under the [v3 contract](certificate-v3.md).
 
 ## 2. The coefficient parameter
 
@@ -313,36 +221,21 @@ every signature, and code that learns the domain at run time, which is
 the CLI and the Python bindings, holds an enum over the two
 instantiations and branches once per entry point (sections 8.1 and 9.2).
 
-### 2.2 What changes in the existing code
+### 2.2 Shared and domain-specific code
 
-The migration touches the following files.
-
-| file | change |
+| Code | Scope |
 |---|---|
-| `src/ring.rs` | `PolynomialRing<D>`, `Domain`, `DomainOps`, `Coefficient`, `rationals`, `polynomial` over `Coefficient`, the parser over `D` |
-| `src/ring/field.rs` | `Felt` becomes public and gains `value()`; `PrimeOps` holds `p` |
-| `src/ring/rational.rs` | new: `RationalOps`, clear denominators, content division, the image of a cleared polynomial mod `p` |
-| `src/poly.rs` | `Polynomial<D>`, `Term<D>`; `add`, `sub`, `scale_monomial`, `sub_scaled`, `make_monic`, `normal_form_refs`, `s_polynomial`, `push_term`, `check_operand` take `&D::Ops` in place of `p: u64`; `Monomial::checked_mul` and `sub_scaled_checked` (section 5); `Display` gains the sign path; `heap_bytes` counts coefficients |
-| `src/ideal.rs` | `Ideal<D>`, `GroebnerBasis<D>` with `D::BasisMeta`; manual `PartialEq`; the compute methods split into one `impl` per domain; the public checked constructor of section 5 |
-| `src/certificate.rs` | `CertifiedGroebnerBasis` holds `GroebnerBasis<PrimeField>`. It gains no parameter of its own. Rational certification has its own type, `CertifiedRationalBasis` |
-| `src/compute/mod.rs` | signatures over the prime-field types; `ComputeLimits` (section 3.8); `verify::Limits` is imported as `VerifyLimits` and `cert::Budget` is renamed `WriterBudget`, because the public `Budget` of section 5 takes the short name |
-| `src/compute/classic.rs`, `src/compute/interreduce.rs`, `src/cert/**` | prime-field signatures; bodies unchanged except the memory meters below |
-| `src/compute/f4/mod.rs` | prime-field types at the boundary (`start`, `max_exponent`, `intern_generators`, `convert_out`), `Limits` folded into `ComputeLimits`, an internal thread count forced to 1 by the modular driver, and the cancellation check of section 3.8 in `Deadline::tick` |
-| `src/compute/f4/kernel.rs` | `Deadline::fork` for the per-worker deadlines it builds, so a worker sees the cancellation flag. The reduction arithmetic is untouched |
-| `src/compute/f4/{basis,pairs,symbolic,matrix,monomial,field,trace}.rs` | unchanged |
-| `src/verify/**` | unchanged, and still importing nothing from the engine side |
-| `tests/**`, `benches/**`, `benchmarks/gb-comparison/runner/**` | follow the signatures |
+| `src/ring.rs`, `src/poly.rs` | Ring identity, generic terms, exponent checks, and coefficient operations. |
+| `src/ring/field.rs` | Prime-field residues and `PrimeOps`. |
+| `src/ring/rational.rs` | `RationalOps`, clearing denominators, removing content, and taking images modulo a prime. |
+| `src/ideal.rs` | Domain-specific computation and certification methods on `Ideal<D>`. |
+| `src/normal_form.rs`, `src/equality.rs` | Division, basis checks, and exact ideal equality over either domain. |
+| `src/compute/classic.rs`, `src/compute/f4/` | Prime-field engines. Each modular worker runs one engine on one thread. |
+| `src/compute/modular/` | The rational driver, its vote, and reconstruction. |
+| `src/verify/` | Independent certificate checks. The rational verifier has its own integer arithmetic. |
 
-The F4 algebra, the monomial table, the matrix layout, and the reduction
-arithmetic do not change. The control plane does, in three places: one
-absolute deadline instead of a per-call one, a cancellation flag that
-reaches the per-worker deadlines `kernel.rs` builds, and a thread count
-the modular driver forces to 1.
-
-`Monomial`, the sealed grevlex order, the exponent bound of 65,535, the
-256-variable cap, and both certificate contracts do not change. A
-monomial carries no coefficient, so nothing about the order or the
-certificates is domain dependent.
+Both domains use the sealed `grevlex-v1` order. A ring has at most 256
+variables. A single exponent is at most 65,535.
 
 ### 2.3 Invariants
 
@@ -368,12 +261,9 @@ certificates is domain dependent.
   `num-bigint` does not expose its allocated capacity, so the number is a
   logical estimate and the docstring says so.
 
-Three meters size polynomials today, and every one of them gains the
-coefficient bytes: `src/compute/classic.rs` (origin cofactors),
-`src/cert/mod.rs` (the writer budget), and `src/compute/interreduce.rs`
-(`term_bytes`, which counts `size_of::<Term>()` alone and misses the
-spilled exponents as well). The modular driver's ledger (section 3.8) and
-the normal form temporaries are the two new meters.
+`Polynomial::estimated_heap_bytes` counts term storage, exponent vectors
+that spill out of inline storage, and coefficient limbs. Section 3.8
+describes how the rational driver charges its retained runs.
 
 ### 2.4 Construction, text, and the term API
 
@@ -558,8 +448,8 @@ category, plus one accumulator. A speculative run discarded under section
 3.8 is not retained, because it was never consumed. There is no
 constant-factor bound relative to the accumulator: a run of `k` primes
 retains `k` modular
-bases whatever the vote does with them, and the term vectors, monomial
-lists, and hash tables around them are counted too. The ledger of section
+bases whatever the vote does with them, and the term vectors and monomial
+lists around them are counted too. The ledger of section
 3.8 charges all of it.
 
 Monomials below the leading monomial take no part in the vote. A basis
@@ -571,10 +461,10 @@ zero.
 
 The accumulator holds one entry per basis element of the prevalent
 category, keyed by the element's leading monomial, which the category
-fixes. An entry maps a monomial to a residue modulo `M`, the product of
-the folded primes, through a hash map, so a monomial first seen in the
-fifth run needs no reindexing of the first four. The map is sorted into a
-term list only when a candidate is built.
+fixes. Each entry stores a sorted `Vec<(Monomial, BigInt)>` of residues
+modulo `M`, the product of the folded primes. A monomial first seen in a
+later run is merged into that row in sorted order. Existing supports keep
+their allocation, while a support change reserves one merged row.
 
 Folding a run extends `M` by one prime and updates each residue with the
 standard incremental step. A monomial the run does not carry contributes
@@ -652,63 +542,51 @@ pub enum RationalStop {
 rule that observes nothing, and a public field cannot be validated by a
 builder.
 
-The loop is one state machine over four pieces of state: the retained
-runs, the accumulator, a held candidate, and a confirmation counter. A
-fifth flag, `rejected`, records that the held candidate failed T1 or T2.
-Every step consumes the next prime of the sequence, runs it, and applies
-the four-step transition of section 3.3. The driver never chooses a
-prime by the category it will land in, because it cannot know that before
-the run.
+The stopping state consists of retained runs and their category counts,
+the prevalent category, the accumulator, a candidate, its confirmation
+counter, and the `rejected` flag. Every step consumes the next prime of
+the sequence, runs it, and applies the transition of section 3.3. The
+driver cannot choose a prime by the category it will produce.
 
-1. Consume runs until the prevalent category holds two of them. A run in
-   a losing category is retained and folded into nothing; it neither
-   increments nor resets the counter, because the counter counts
-   confirmations of the prevalent category.
-2. Build the candidate: CRT over the category's runs, then lift. Clear
-   `rejected`. A failed lift consumes the next prime and repeats this
-   step.
-3. Set the counter to zero. Consume further primes. For a run that lands
-   in the prevalent category, fold it, lift again, and compare the new
-   candidate with the held one as an algebraic value: same ring, same
-   ordered polynomial list, ignoring `BasisMeta`. Equal increments the
-   counter. A different candidate replaces the held one, clears
-   `rejected`, and sets the counter back to zero. A failed lift holds no
-   candidate at all: it drops the held one, clears `rejected`, sets the
-   counter to zero, and leaves the machine waiting for a candidate, which
-   the next successful lift becomes.
-4. A change of prevalent category rebuilds as section 3.3 says and
-   returns to step 2. Candidates from two categories are never compared:
-   their leading monomial sets differ, so the comparison would mean
-   nothing.
-5. Stop when the counter reaches `extra`. Under
-   `RationalStop::ContainsInput`, run T1 and T2 first, unless `rejected`
-   is already set, in which case go straight back to step 3 without
-   rerunning them. A candidate the tests reject sets `rejected` and
-   returns to step 3, so the exact tests run again only after the lift
-   itself changes. Without that flag, every further confirming prime
-   would pay for the same rejected candidate again.
+1. Consume runs until the prevalent category has at least two retained
+   runs. Category counts use the ordered leading monomial list. A run in
+   a losing category remains retained, but does not fold or change the
+   confirmation counter. A change of prevalence rebuilds the accumulator
+   from all retained runs in the new category and clears the candidate.
+2. Build a candidate from the prevalent category by CRT and rational
+   reconstruction. Clear `rejected`. A failed lift clears the candidate
+   and waits for the next successful lift.
+3. Consume further primes. For a run in the prevalent category, fold it
+   and compare its residues with the held candidate. An agreeing run
+   increments the counter. Otherwise reconstruct the candidate. An equal
+   rational basis increments the counter. A different basis replaces the
+   candidate, clears `rejected`, and sets the counter to zero. A failed
+   lift clears the candidate and sets the counter to zero.
+4. A change of prevalent category returns to step 2. Candidates from two
+   categories are never compared because their leading monomial lists
+   differ.
+5. When the counter reaches `extra`, `RationalStop::Unchanged` returns
+   the candidate. `RationalStop::ContainsInput` first clears the
+   accumulator and runs T1 and T2. A nonzero remainder marks the
+   candidate `rejected`; a later run must produce a changed candidate
+   before the driver can stop. The exact tests do not run again for the
+   same rejected candidate.
 6. An exhausted budget, an exponent limit, or any other `ComputeError`
    raised inside T1 or T2 is not a rejection. It stops the whole rational
    run and is returned as itself. Only a nonzero remainder is evidence
    about the candidate.
 
-So a stop takes at least `extra + 2` runs of one category. What a
-confirming prime gives: folding prime `q` and getting the same lift means
-the lifted basis agrees with the run over `q`, which the earlier lift did
-not use. That is evidence of the same shape as the check Singular calls
-`pTest_std` and the check Groebner.jl performs modulo a fresh prime, and
-weaker than either, because those pick their test prime at random and
-this sequence is fixed and public. No probability statement attaches to
-it. The variant is named `Unchanged` after what it observes.
+For a nonzero input, a stop takes at least `extra + 2` runs of one
+category. A confirming prime `q` gives a basis consistent with the
+earlier lift modulo `q`. Singular's `pTest_std` and Groebner.jl use a
+fresh random prime for a related check. Sylvester's sequence is fixed
+and public. No probability statement follows. If every generator is zero,
+the driver returns the empty basis without starting a prime run.
 
-T1 and T2 are the exact tests over `Q`, run on the lifted basis `G` with
-the division of section 5. They do not call the public `normal_form`,
-which would start a fresh duration and a fresh memory scope. They call
-the internal division entry point, which takes the run's absolute
-deadline and the residual of the same ledger. Before they start, the
-driver cancels and joins every outstanding prime run, so their working
-memory is the whole residual and not a share of it. They run under a
-fresh cancellation flag, per the generation rule of section 3.8.
+T1 and T2 are exact tests over `Q` on the lifted basis `G`. Before they start,
+the driver joins every outstanding prime run and releases the accumulator.
+Both tests share the run's deadline, residual memory allowance, and
+cancellation flag.
 
 - **T1.** Every generator in `F` reduces to zero modulo `G`. Then
   `<F>` is contained in `<G>`.
@@ -716,107 +594,105 @@ fresh cancellation flag, per the generation rule of section 3.8.
   `G`. Then `G` is a Gröbner basis of `<G>`, and being monic and
   interreduced, the reduced one.
 
-Together: `G` is the reduced Gröbner basis of an ideal that contains
-`<F>`. The containment of `<G>` in `<F>` is not tested and does not
-follow. The gap is exactly the failure this repository already knows:
-`G = {1}` passes T1 and T2 on every input. `tests/known_defects.rs`
-exists because an output-only check accepts `{1}`, so the docstring of
-`RationalStop::ContainsInput`, the README, and this section all say it.
-Closing the gap needed cofactors over `Q`, which is section 4. The crate
-did not take that route. A v3 certificate establishes equality over `Q`
-without cofactors.
+Together T1 and T2 establish that `G` is the reduced Gröbner basis of an
+ideal containing `<F>`. They do not test the reverse inclusion. For
+example, `G = {1}` passes both tests for every input.
+`Ideal::check_basis_equality` supplies the missing inclusion through
+cofactors. The v3 verifier uses a different argument (section 4).
 
-Cost. T2 divides the S-polynomial of every pair of `G` except a pair whose
-leading monomials are coprime or strictly chained, with the coefficient
-growth the multimodular pipeline exists to avoid. The cost of
-T2 is a measured property of the harness runs, not a claim made here.
+T2 first tries fraction-free reduction in `src/normal_form/rational.rs`.
+It clears denominators in each basis polynomial and forms S-polynomials
+with integer coefficients. To cancel a lead of coefficient `c` using a
+shifted reducer with leading coefficient `d`, it sets `g = gcd(c,d)`.
+It multiplies the row by `d/g` and subtracts `c/g` times the reducer.
+This is a rational reduction up to a nonzero scalar. A zero row proves
+a standard representation.
+
+For a fixed list, order the pairs `i < j` by `(degree(L), i, j)`, where
+`L` is the lcm of the two leading monomials. A third lead dividing `L`
+gives a chain if both child pairs precede the parent. A proper divisor
+has lower degree. At equal lcm, the sorted pair on `i,k` precedes the
+parent exactly when `k < j`. The pair on `j,k` needs `k < i`.
+By induction each child S-polynomial is a sum of basis multiples whose
+leading monomials lie strictly below its lcm. Scale each sum by the
+quotient of `L` by that child lcm. Every product remains strictly below
+`L`. Adding the sums with the appropriate signs gives the parent
+S-polynomial. This argument does not depend on the order of the visits.
+
+The check collects the monomials of the remaining S-polynomials. For
+each reducible monomial it records one reducer and the monomials of its
+shifted tail. It repeats this step for newly introduced monomials. Some
+coefficients cancel before their rule runs. If the table grows past
+its column or memory limit, the check falls back to ordered division.
+
+The table orders its columns by descending grevlex. Every shifted tail
+points strictly forward because multiplication preserves the order.
+The least active bit therefore selects the next leading monomial.
+Rescaling visits all active coefficients, including those in the
+current word. Workers share the table and the cleared basis. Each takes
+one pair at a time and keeps its own coefficients and active bits.
+The available workspace bounds the number of workers.
+
+Only a complete proof of T2 skips the ordered division check in
+section 5. The caller first checks the deadline and cancellation again.
 
 ### 3.8 Limits, threads, cancellation, determinism
 
-**One absolute deadline.** `ComputeOptions::deadline()` builds
-`Instant::now() + timeout` at every call, and `f4::Limits::of` does the
-same, so calling `compute::groebner_basis` once per prime would restart
-the timeout on every prime. The design promotes `f4::Limits` to
-`compute::ComputeLimits` and adds an internal
-`compute::groebner_basis_with_limits(ring, generators, options,
-&ComputeLimits)`. The driver builds `ComputeLimits` once and passes the
-same absolute deadline to every prime run. The public entry points build
-it once at their top and call the same function, so there is one path.
-The rename matters: `src/compute/mod.rs` already imports `verify::Limits`
-and `cert::Budget`, which become `VerifyLimits` and `WriterBudget`, and
-`f4::solve`, `f4::solve_recorded`, `groebner_basis`,
-`groebner_basis_with_report`, and `groebner_basis_certified` all move to
-the new type.
+**One absolute deadline.** `Budget::timeout` stores a duration. Each public
+entry point converts it to `ComputeLimits` once, which records one absolute
+deadline. The rational driver keeps that value while it searches for
+primes, runs modular computations, folds CRT rows, and reconstructs
+coefficients. Nested calls receive the same deadline with a residual
+memory allowance. A prime cannot restart the timeout for the whole run.
 
-The deadline covers the driver's own work, not only the prime runs.
-Normalization, the prime search, the modular images, the vote, the
-accumulator rebuild, the CRT fold, and the reconstruction all check it in
-their loops, once per element rather than once per phase. One big-integer
-operation cannot be interrupted, so a check sits before and after each
-one, and the granularity of the deadline is the cost of one such
-operation. Without those checks, `ComputeOptions::timeout` would cover
-the prime runs and not the whole rational computation.
+Prime search, modular images, CRT folding, reconstruction, and candidate
+agreement poll the deadline. State transitions check it before consuming
+a run. An individual big-integer operation can run past the deadline.
 
-**Cancellation.** `ComputeLimits` carries an optional cancellation flag,
-an `&AtomicBool`. `Deadline::tick` in `src/compute/f4/mod.rs` and the
-classic backend's deadline check read it, and `Deadline::fork` passes it
-to the per-worker deadlines `src/compute/f4/kernel.rs` builds, so a
-cancelled run stops inside a parallel batch too.
+**Cancellation.** `ComputeLimits` carries optional `Arc<AtomicBool>` flags.
+The classic and F4 backends poll them. `Deadline::fork` passes the flags
+to F4 workers.
 
-A flag is never reset. Each speculative wave gets a fresh
-`Arc<AtomicBool>`, and so does each exact-test phase. Cancelling a wave
-therefore cannot leak into the work that follows it, which resetting one
-shared flag would risk: a worker that has not yet joined would clear a
-flag the next phase depends on, or the next phase would start already
-cancelled.
+A private wave flag is never reset. Each speculative wave gets a fresh
+`Arc<AtomicBool>`. Exact tests use the caller's cancellation flag. A wave
+flag therefore cannot cancel later work, and a worker cannot clear a flag
+used by a later phase.
 
-Cancellation stays below the public error boundary. `ComputeError` is a
-public exhaustive enum and gains no variant: adding one would change
-every downstream match, and a caller who never asked for cancellation
-would have to handle it. The backends return a crate-private
-`RunError::{Compute(ComputeError), Cancelled}`, the modular driver
-consumes `Cancelled`, and the public entry points map the other arm
-straight through. Nothing else in the crate sees the difference.
+Cancellation stays below the public error boundary. The backends return
+crate-private `RunError::{Compute(ComputeError), Cancelled}`. Public entry
+points map `Cancelled` to `ComputeError::Timeout`.
 
-**Threads.** `ComputeOptions::threads(n)` runs up to `n` prime runs at
-once. Each prime run is called with an internal options value whose
-thread count is 1, so the outer concurrency is `n` and not `n^2`. This is
-where the parallelism of the rational path lives. If the outer pool
-cannot be built, the driver runs the primes on the calling thread and the
-report says the concurrency it had.
+**Threads.** `ComputeOptions::threads(n)` sets an upper bound on the
+number of simultaneous prime runs. Each uses one thread. Failure to
+spawn a worker leaves its prime and memory share for the calling thread.
+The same count bounds the T2 check after the prime runs join.
+Section 3.9 describes the optional layout cache.
 
-**Speculation.** Runs are started in sequence order and consumed in
-sequence order. When the state machine stops, the driver sets the
-cancellation flag, joins every outstanding run, and discards its result
-whole: it touches no vote, no accumulator, no lift, and no counter. A
-cancelled run that crosses the deadline while it is winding down does not
-turn the result into a `Timeout`, because the logical stop happened
-first. That rule is stated so the outcome does not depend on how fast a
-worker notices the flag.
+**Speculation.** The driver consumes results in prime order. Once it
+stops consuming a wave, it sets the wave flag and joins every outstanding
+worker. Discarded results contribute no votes. Their primes remain
+available for a later wave.
 
-**The ledger.** The memory limit charges, all by the meter of section
-2.3: the cleared integer generators, the retained modular bases of every
-category, the category tables, the CRT accumulator with its big-integer
-bytes, the CRT and reconstruction scratch values, the modular ring and
-generator images in flight, and the held candidate.
+**The ledger.** The driver charges the input, cleared generators,
+retained modular bases, category lists, prime sequence, CRT accumulator,
+and candidate. The fold and reconstruction builders account for temporary
+buffers before allocating them. The estimate for the Euclidean algorithm
+uses the current modulus width. These estimates do not cap process memory.
 
-There is no separate reservation for an output whose size is not yet
-known. The driver splits the whole residual into one share per concurrent
-run. A run's working memory is charged to its share, and the share covers
-both the engine structures and the output the run builds out of them,
-which is what the engine's own accounting already does at `convert_out`.
-When a run ends, the driver charges the measured size of its output to
-the ledger and releases the share in the same step, so no window exists
-in which either both or neither is counted.
+Each worker gets a share of the residual for its ring, generator images,
+engine, and output. `unjoined_bytes` reserves the shares for unfinished
+workers and results awaiting consumption. As the driver consumes each
+result, it replaces the share with the basis storage estimate. It records
+the vote before folding the run.
 
-A run that
-reports `MemoryLimitExceeded` under that share has not shown that the
-whole budget is gone. The driver cancels and joins the runs after it in
-the sequence, discards their results, and retries the same prime alone
-with the whole residual. Only a second failure is reported as
-`ComputeError::MemoryLimitExceeded`. Speculation restarts after the
-retry. The residual is that the ledger counts
-tracked bytes and not process resident set size.
+If a worker runs out of space, the driver joins the wave and retries that
+prime alone. A serial run can release the accumulator and retry once. If a
+fold runs out of space while other shares are outstanding, the driver joins
+the wave and rebuilds from retained runs. The last run already has a vote.
+Folding it twice would repeat a prime in the modulus.
+
+The driver releases the accumulator before T1 and T2. If the check rejects
+a candidate, the next fold rebuilds the accumulator in prime order.
 
 **Determinism, with its condition.** When the run succeeds, the basis and
 every counter in `ModularLift` are identical at 1, 2, 8, and 16 threads,
@@ -828,60 +704,48 @@ thread count can be the difference between a completed run and
 `MemoryLimitExceeded`. The report carries the concurrency, and the test
 asserts equality across thread counts for runs that succeed.
 
-### 3.9 What the design leaves out: learn and apply
+### 3.9 Coefficient-free layout reuse
 
-msolve and Groebner.jl do not run full F4 per prime. A first run, or in
-Groebner.jl's case a few of them, records the trace of the computation,
-which pairs entered which batch and which rows reduced against which, and
-later primes replay it: no symbolic preprocessing, no pair selection,
-only the linear algebra.
+Unbounded F4 runs can reuse a prefix of symbolic batch layouts across
+primes. A worker records a plan while the other workers in that wave
+compute independently. Later waves borrow the plan. The cache has a fixed
+size limit. Runs with a memory cap and certificate writers use no plan.
 
-This design does not implement it, for two reasons. The replay needs a failure
-path for a pivot that was nonzero over the learning prime and vanishes
-over a later one, which is a second notion of unluckiness with its own
-detection and fallback. And the F4 engine's existing trace recorder
-serves `docs/certificate-v2.md` section 9.4, whose contract is frozen and
-is not the trace a replay needs; making one recorder serve both is a
-design job of its own.
+Each image modulo a prime can lose terms but cannot gain them. Before
+recording or reusing a plan, the driver compares each image's term count
+with that of its cleared generator. Equal counts fix the supports and
+initial packing width. F4 also checks the ordered generator indices
+after monic deduplication.
 
-The consequence: the rational path runs a full F4 per prime, and the
-prime runs are concurrent. How that compares
-with msolve is what the record will say, and no ratio is claimed here.
+These checks give the same indexed monomials and initial pair queue.
+Each worker selects its own pairs. A matching layout skips symbolic
+preprocessing and matrix construction. Elimination uses the worker's
+own coefficients. Before reusing another batch, F4 checks the ordered
+supports of all new pivots. Equal supports give the same basis supports
+and pair queue for the next batch. A mismatch keeps the computed pivots
+and disables the remaining suffix. A lane restart or a smaller batch
+also disables reuse.
+
+This induction concerns the F4 run at one prime. The plan carries no
+cofactors or certificate trace. The stopping rule over `Q` remains
+heuristic.
 
 ## 4. Certification over Q
 
-This section is the design as written before the v3 contract. It argues
-that a per-prime certificate would not certify the lift. The crate later
-added certification of a finished basis, which does not certify the lift
-either: `docs/certificate-v3.md` writes the rational basis in the
-certificate and checks it over `Q` with exact arithmetic, so the checked
-object is the result and not the steps that produced it.
+### 4.1 Scope of a certificate
 
-### 4.1 What a per-prime certificate would prove
+A prime-field certificate establishes a result for its own input in
+`F_p`. Even if every prime image has an accepted certificate, the vote,
+CRT, and reconstruction still need justification over `Q`.
 
-Over `F_p`, `groebner_basis_certified` returns a value only after an
-isolated verifier accepts bytes. `docs/certificate-v1.md` and
-`docs/certificate-v2.md` section 2 state the facts that acceptance
-establishes.
-
-Over `Q` a run could write and verify one certificate per prime. A caller
-holding `k` accepted certificates would know, for each prime, that `G_p`
-is the reduced Gröbner basis of `F mod p`. That says nothing about `G`
-over `Q`. The lift is outside every certificate: the vote, the CRT, and
-the reconstruction are steps no verifier checked, and they are exactly
-where a wrong answer comes from. A bundle of accepted certificates next
-to an unverified lift is a certified-looking value with an uncertified
-conclusion, which is worse than an honest unverified one.
+The [v3 verifier](certificate-v3.md) checks the proposed rational basis
+over `Q` and uses an embedded v2 certificate for a dimension bound.
+It accepts a basis independently of how the producer obtained it.
+`Ideal<Rationals>::groebner_basis_certified` computes and certifies a
+basis. `certify_basis` takes an existing candidate. Both methods return
+`CertifiedRationalBasis` on success.
 
 ### 4.2 The stopping rule
-
-The design had no certified path over `Q`, and the type system said so:
-`groebner_basis_certified` was an inherent method on `Ideal<PrimeField>`
-alone. `CertifiedGroebnerBasis` holds a `GroebnerBasis<PrimeField>` and
-takes no parameter of its own. `Ideal<Rationals>` now has its own
-`groebner_basis_certified` and `certify_basis`, which return
-`CertifiedRationalBasis`. The stopping rule below stays the uncertified
-path, and its `Established` values keep the meaning given here.
 
 Every basis carries what its domain records about its own origin, through
 `D::BasisMeta`:
@@ -924,55 +788,42 @@ pub enum Established {
 }
 ```
 
-Over `PrimeField`, `BasisMeta` is `()` and there is no accessor, because
-`&()` reads as information and is not. Over `Rationals`, `lift` returns
-`None` for a checked basis, which is the honest answer: the value exists
-and no modular run produced it. Nothing fabricates counters for it.
+Over `PrimeField`, `BasisMeta` is `()`. Over `Rationals`, `lift` returns
+`None` for a supplied, checked basis.
 
-The counters are exact, not indicative. `primes_consumed` counts the runs
-the driver consumed in sequence order; a speculative run discarded under
-section 3.8 is not one of them and appears in no counter.
-`primes_folded + primes_discarded = primes_consumed` holds at the stop,
-and a run folded into a category that later lost prevalence counts as
-discarded, since the count is relative to the final accumulator.
-`primes_skipped` counts primes rejected before any run and is not part of
-that sum. `Established` names propositions; the counters sit beside it.
+The driver counts consumed runs in prime order. Speculative runs in
+a discarded suffix contribute nothing. At the stop,
+`primes_folded + primes_discarded = primes_consumed`. A run in a category
+that lost the vote counts as discarded. The separate `primes_skipped`
+counter covers primes rejected before a run.
 
-### 4.3 What a rational certificate would take
+### 4.3 Exact cofactors
 
-This section records the cofactor route, which the crate did not take.
-`docs/certificate-v3.md` does not carry cofactors. It bounds dimensions
-with a prime-field certificate instead. A cofactor certificate over `Q`
-needs, for each `g` in `G`, an identity `g = sum_i h_i f_i` over `Q` that
-a verifier can check by multiplying out.
+The library can also check ideal equality without a v3 certificate.
+For each candidate element `g`, it finds cofactors in the original
+generator order and checks `g = sum_i h_i f_i` by exact multiplication.
+It also checks the candidate basis and reduces every input generator
+against it.
 
-Reconstructing the `h_i` multimodularly is not a matter of running the
-existing cofactor tracking at many primes. Cofactors are not unique, and
-the classic backend can take different reduction paths at different
-primes, so per-prime cofactors need not be reductions of one rational
-object. Coefficient-wise CRT over them has no guaranteed common rational
-target: per-prime cofactors may align, and nothing in the engines makes
-them. A rational cofactor lift therefore needs a derivation fixed across
-primes, which is the
-learn-and-apply trace of section 3.9 extended to carry a change matrix,
-or a separate step that solves for a representation over `Q` once `G` is
-known.
+Cofactors need not be unique. Different primes can select different
+reduction paths. Their coefficients may have no common rational target
+for CRT. The [exact check](../src/equality.rs) instead works directly
+in the coefficient domain of the input. Once the tracked leading
+monomials cover every candidate lead, the check can try the identities
+without completing all critical pairs. Unused generators keep zero
+cofactors in their original positions.
 
-Size is the second obstacle, and it is a hypothesis here, not a
-measurement: cofactor coefficients over `Q` are expected to be much
-larger than basis coefficients, which would push both the certificate
-bytes and the verifier's multiplication past what the caps in
-`docs/certificate-v2.md` section 8 are set for. Before anyone designs a
-v3 schema, that expectation needed a number from a real cofactor lift. The
-v3 schema that exists avoids the question and does not answer it.
+[Lean export](lean-receipts.md) can use these identities and the reverse
+reductions to prove ideal equality. That theorem makes no claim about
+the monomial order or the Gröbner property.
 
 ## 5. Normal form, membership, and a basis the caller brings
 
-Division by a basis is one algorithm, in `src/normal_form.rs`, generic
-over `D: Domain`, used by four callers: `GroebnerBasis::normal_form`, the
-T1 and T2 tests of section 3.7, the checked constructor below, and the
-CLI's `normal-form` subcommand. The verifiers keep their own division and
-do not use it, which `tests/isolation.rs` continues to check.
+The division in `src/normal_form.rs` is generic over `D: Domain`.
+It serves `GroebnerBasis::normal_form`, T1, the ordered T2 check, the
+checked constructor below, and the CLI's `normal-form` subcommand.
+The verifiers keep their own division. `tests/isolation.rs` checks
+the module boundary.
 
 ```rust
 pub struct Budget { timeout: Option<Duration>, memory_limit: Option<usize> }
@@ -1038,8 +889,10 @@ a basis a user supplies. `GroebnerBasis::new` is crate-private because a
 `GroebnerBasis` that is not one would make every method on it
 meaningless. The constructor therefore checks, under the budget, that
 the list holds no zero polynomial and is monic, sorted strictly
-descending by leading monomial, duplicate-free, interreduced, and closed
-under T2 of section 3.7.
+descending by leading monomial, duplicate-free, and interreduced. It
+also applies the Buchberger criterion. Over `Q` it first tries the
+fraction-free check of section 3.7. The ordered check skips coprime
+pairs and pairs covered by the strict-chain criterion.
 
 ```rust
 pub enum BasisError {
@@ -1055,37 +908,24 @@ pub enum BasisError {
 }
 ```
 
-`NotGroebner { left, right }` names the first index pair in ascending
-lexicographic order, over the caller's own indices, whose S-polynomial
-has a nonzero remainder. Naming the first pair makes the error a function
-of the input and not of the order the checker happened to walk.
+`NotGroebner { left, right }` names the first tested pair with a nonzero
+remainder. The checker visits pairs in lexicographic order of the caller's
+indices. A skipped pair cannot be the reported pair.
 
-`ExponentLimit` is here for the same reason as in `NormalFormError`.
-Building an S-polynomial multiplies the tail of each side by a quotient
-monomial, and that product can pass 65,535 even when both leading
-monomials and their least common multiple fit. The check uses
-`Monomial::checked_mul` and `Polynomial::sub_scaled_checked` throughout,
-so the case is an error and not a panic.
-
-A checked basis is a check, not a certificate. Over `Q` the basis records
-`RationalMeta::Checked`, so `lift()` returns `None`.
-`Ideal<Rationals>::certify_basis` takes such a basis and writes a v3
-certificate for it.
+A checked basis over `Q` records `RationalMeta::Checked`, so `lift()`
+returns `None`. To check equality with an input ideal, use
+`Ideal::check_basis_equality` or request independent certification with
+`Ideal<Rationals>::certify_basis`.
 
 `NormalFormError` has four variants: `RingMismatch`,
 `ExponentLimit { limit }`, `Timeout`, and `MemoryLimitExceeded`.
 
-`ExponentLimit` is not theoretical, and it needs work in `src/poly.rs`.
-Divide `x^65535 * y` by a basis holding `x^65535 + y^65535`. The
-quotient monomial is `y`, and the tail multiple needs `y^65536`. Every
-stored exponent fits a `u16`; the intermediate does not. Two functions
-multiply monomials on this path today and both call `expect` on the
-addition: `Monomial::mul`, correct for the engines because they bound a
-pair's degree first, and `Polynomial::sub_scaled`, which multiplies the
-multiplier into every term of the reducer. The design adds
-`Monomial::checked_mul` and `Polynomial::sub_scaled_checked`, both
-returning the exponent failure, and `src/normal_form.rs` uses only those.
-The `expect` on the engine path stays where it is.
+Both errors can report `ExponentLimit`. For example, divide
+`x^65535 * y` by `x^65535 + y^65535`. The quotient monomial is `y`,
+and the tail multiple needs `y^65536`. The input exponents fit in
+`u16`. The intermediate exponent exceeds that width.
+`Polynomial::s_polynomial_checked` checks the scaled terms of each
+S-polynomial. `Polynomial::cancel_lead` checks tail products in division.
 
 ## 6. Hilbert series and dimension
 
@@ -1135,14 +975,11 @@ impl<D: Domain> GroebnerBasis<D> {
 impl<D: Domain> Ideal<D> { pub fn has_homogeneous_generators(&self) -> bool; }
 ```
 
-`dimension` first tests whether `N` is the zero polynomial, which is the
-unit ideal: the quotient ring is zero, its series is 0, and its dimension
-is -1 by the usual convention. Both `dimension` and `multiplicity` return
-`None` there, and the docstring names the convention. Cancelling `(1 - t)`
-out of a zero numerator would not terminate, which is why the test comes
-first. Otherwise `dimension` divides `N(t)` by `(1 - t)` while the
-division is exact, `k` times, and returns `n - k`; `multiplicity` is the
-value at 1 of what is left.
+The unit ideal gives the zero ring, with numerator zero.
+`dimension` and `multiplicity` both return `None` for that ring.
+Otherwise, write `N(t) = (1 - t)^k M(t)` with `M(1) ≠ 0`. The Krull
+dimension is `n - k` and the multiplicity is `M(1)`. The series stores
+these values together.
 
 The two homogeneity methods are named for what they check.
 `Ideal::has_homogeneous_generators` looks at the generators, which is
@@ -1157,91 +994,63 @@ generic function with no coefficient arithmetic in it.
 
 ### 6.2 The algorithm
 
-The numerator comes from the recursion on the minimal monomial generators
-of `L` (Bigatti; Bayer and Stillman), not from counting standard
-monomials. The recursion is the numerator form of the exact sequence
+The recursion on the minimal generators of the leading monomial ideal
+`L` uses the exact sequence of multiplication by a power of a variable
+(Bigatti, Bayer and Stillman). For any positive `r` it gives
 
-    0 -> (R / (L : x_j))(-1) --*x_j--> R / L -> R / (L + (x_j)) -> 0,
+    0 -> (R / (L : x_j^r))(-r) --*x_j^r--> R / L -> R / (L + (x_j^r)) -> 0,
+    N(L) = N(L + (x_j^r)) + t^r N(L : x_j^r).
 
-which gives
+If the supports are pairwise disjoint, the generators form a regular
+sequence unless one equals 1. The unit ideal gives numerator zero.
+Otherwise the numerator is the product of `1 - t^d` over the generator
+degrees `d`. Each factor lowers the dimension by one and multiplies the
+multiplicity by `d`. The empty product gives dimension `n` and
+multiplicity one. The product uses one dense vector. Each factor
+subtracts a shifted copy in descending index order. Only multiples of
+the gcd of the previous degrees can have nonzero coefficients.
 
-    N(L) = N(L + (x_j)) + t * N(L : x_j).
+If supports overlap, choose a variable from a mixed generator.
+Prefer the variable that occurs in the most generators. Break ties by
+the smallest variable index. Let `r` be its least positive exponent
+among the generators. The left branch replaces every generator divisible
+by `x_j` with the single generator `x_j^r`. The right branch divides
+every such generator by `x_j^r`. Division preserves nondivisibility
+within that group. Only unchanged generators can become redundant.
 
-An earlier draft justified this by an ideal identity,
-`L = (L : x_j) ∩ (L + (x_j))`, which is false: for `L = (x^2)` both sides
-of the intersection are `(x)`. The exact sequence is the justification,
-and the numerator identity itself is correct.
+The sum of the minimal generator degrees decreases in each branch.
+The left branch replaces at least one mixed generator of degree
+greater than `r`. The right branch removes at least `r` from the sum.
+For example, `(x^65535, x^65534*y)` splits once at `x^65534`.
 
-Base cases, tested in this order:
+The worklist stores the pending branch and the shift `r`. It uses
+ascending grevlex lists of minimal generators as memo keys. On return
+from the second branch it adds the shifted numerator to the first.
+The factor `t^r` evaluates to one at `t = 1`. The larger pole order
+gives the dimension. At equal orders the positive multiplicities add,
+so their leading terms cannot cancel.
 
-- A generator equal to 1, the unit ideal: `N = 0`.
-- No generators: `N = 1`.
-- One generator `m`: `N = 1 - t^{deg m}`.
-- Every generator a pure power of a distinct variable: `N` is the
-  product of `1 - t^{d_i}`, one factor per generator.
+The work can grow with the number of subproblems. The budget covers
+live generator sets, the worklist, the memo table, and dense coefficient
+vectors. Coefficients use `BigInt` with the size estimate in section 2.3.
+Exhaustion returns `HilbertError::Timeout` or
+`HilbertError::MemoryLimitExceeded`.
 
-Otherwise pick the pivot variable `x_j` from a generator that is not a
-pure power, taking the variable that occurs in the most generators among
-those that appear in such a generator, and breaking a tie by the smallest
-variable index. Correctness and termination do not depend on the tie
-break; the traversal and the budget it spends do, so it is fixed here. That restriction is what makes the
-recursion terminate: `x_j` is then not itself a minimal generator of `L`,
-so `L + (x_j)` and `L : x_j` both have a strictly smaller sum of minimal
-generator degrees than `L`, and that sum is the termination measure. A
-pivot chosen without the restriction can return the parent problem: for
-`L = (x, y z)` the variable `x` gives `L + (x) = L`. Generator sets are
-interreduced to their minimal generators before each recursive call, and
-canonical sets are memoized, so a subproblem the recursion reaches twice
-is computed once.
+## 7. Public API
 
-The recursion branches, and no proved bound on its work is offered here.
-So `hilbert_series` takes a `Budget` and returns `HilbertError::Timeout`
-or `HilbertError::MemoryLimitExceeded`. The budget charges the live
-generator sets, the memo table with its keys, every cached and live
-numerator vector, and the temporaries of the polynomial additions,
-counting each `BigInt` coefficient by the estimate of section 2.3. The
-numerators are the large values here, so a budget that counted only
-generator sets would report a limit that does not bound what the
-recursion holds. Numerator coefficients are `BigInt` because a
-fixed-width type would need an overflow story that no measurement here
-supports.
+A ring fixes the coefficient type. `Polynomial::terms` yields
+`(&D::Coeff, &[u16])`. For a prime field, `Felt::value` returns the
+residue. For the rationals, the coefficient is a `BigRational`.
 
-## 7. Public API changes
+Both domains provide `Ideal::check_basis_equality`. The resulting
+`EqualityCheck<D>` carries the input, the basis, and cofactors expressing
+each basis element in the generators. The caller can also request
+independent certification. `Ideal<PrimeField>::groebner_basis_certified`
+returns a `CertifiedGroebnerBasis`. The rational method returns a
+`CertifiedRationalBasis`, as does `Ideal<Rationals>::certify_basis` on a
+supplied candidate.
 
-Backward compatibility is not a goal before API stability. Everything below
-is a break, disclosed in `CHANGELOG.md`, with no alias left behind.
-
-| item | before | after |
-|---|---|---|
-| ring, polynomial, ideal, basis | `PolynomialRing` | `PolynomialRing<D>`, `Polynomial<D>`, `Ideal<D>`, `GroebnerBasis<D>` |
-| `PolynomialRing::modulus` | `u64` | `u64`, on `PolynomialRing<PrimeField>` only |
-| ring constructors | `prime_field` | plus `rationals` |
-| `Polynomial::terms` | `(u64, &[u16])` | `(&D::Coeff, &[u16])`; `Felt::value()` gives the `u64` back |
-| `PolynomialRing::polynomial` | `(i64, exps)` | `(impl Into<Coefficient>, exps)` |
-| budget | fields of `ComputeOptions` | a `Budget` value held by `ComputeOptions` |
-| `groebner_basis_certified` | on `Ideal` | on `Ideal<PrimeField>`; a later line adds `Ideal<Rationals>` |
-| `CertifiedGroebnerBasis::basis` | `&GroebnerBasis` | `&GroebnerBasis<PrimeField>` |
-
-Added: `Domain`, `PrimeField`, `Rationals`, `DomainOps`, `PrimeOps`,
-`RationalOps`, `Felt` (now public), `Coefficient`, `Budget`,
-`CancellationToken`, `RationalOptions`, `RationalStop`, `RationalMeta`, `ModularLift`,
-`Established`, `HilbertSeries`, `HilbertError`, `NormalFormError`,
-`BasisError`, `DivisionResult`, `ArithmeticError`, `ComputeError::PrimesExhausted`,
-`RingError::{CoefficientNotInvertible, ZeroDenominator}`,
-`ParseError::ZeroDenominator`, `GroebnerBasis::{normal_form, contains,
-from_polynomials, divide, hilbert_series, krull_dimension, is_homogeneous,
-is_zero_dimensional, finite_quotient}`, `GroebnerBasis<Rationals>::lift`,
-`Ideal::has_homogeneous_generators`, `Polynomial::{try_add, try_sub,
-try_mul, try_neg, try_pow, try_scale}`, `FiniteQuotient`, `QuotientError`,
-`MultiplicationMatrix`, `UnivariatePolynomial`, `ResultEnvelope`,
-`EnvelopeDomain`, `ClaimedProvenance`, and `EnvelopeError`.
-
-Removed: nothing beyond the signature changes above. `Backend`,
-`F4Counters`, `verify::verify`, and both certificate contracts are
-untouched.
-
-The rational compute call takes its own options type, so no option on it
-is inert:
+`RationalOptions` pairs compute options with a stopping rule.
 
 ```rust
 pub struct RationalOptions { compute: ComputeOptions, stop: RationalStop }
@@ -1277,445 +1086,249 @@ harness reads what `ModularLift` carries.
 
 ## 8. The CLI
 
-### 8.1 Crate and shape
+### 8.1 Boundary and commands
 
-`crates/sylvester-cli`, binary `sylv`, depends on the workspace library
-and on `clap` with the derive feature. The path supports workspace
-builds. The version makes the published package resolve on crates.io. `clap`
-is a dependency of the binary alone.
+`crates/sylvester-cli` builds the `sylv` binary. It resolves the input ring
+once into `AnyRing`, then dispatches to the typed prime-field or rational
+implementation. The public command set is `gb`, `certify`, `normal-form`,
+`member`, `hilbert`, `dim`, `quotient`, `lean`, and `verify`.
+`gb` also has the `basis` alias, `normal-form` has `nf`, and
+`quotient` has `standard-monomials`.
 
-The binary learns the domain at run time, so it holds one enum over the
-two instantiations and branches once, right after it reads the ring:
+The [CLI README](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-cli/README.md) is the canonical flag
+reference. It contains examples for human use and an agent workflow. The
+command reads `FILE` or `-` for standard input. `--timeout` covers
+reading, parsing, computation, verification, and output. `--memory` covers
+the command's estimated live data.
 
-```rust
-enum AnyIdeal { Prime(Ideal<PrimeField>), Rational(Ideal<Rationals>) }
-```
+### 8.2 Ring and format resolution
 
-Every subcommand matches that enum once and then runs typed code. This is
-the boundary cost of section 2.1, and it is confined to `main.rs` and the
-format readers.
+The CLI reads `ms`, `syl` (also `sylq`), `text`, and `json`.
+`ms` and `text` can name the ring. `syl` and `sylq` carry coefficient
+and exponent data without ring names. `json` is a
+`sylv-result-v1` computation record. If a source names a ring, all other
+sources must agree with it. If no source names a ring, exactly one of
+`--modulus` and `--rationals` is required. A command rejects
+rational-only options on a prime-field ring.
 
-### 8.2 Subcommands
+`gb` and `certify` write basis records with `--out-format json`.
+Query commands use `--json` for a separate report schema. The five query
+commands are `normal-form`, `member`, `quotient`, `dim`, and
+`hilbert`. Their reports use exact coefficient strings and state the
+domain, variables, and query schema. The
+[result-format document](result-format.md) defines computation records. The
+CLI README defines query report fields.
 
-Each subcommand has its own grammar. `FILE` is a path, or `-` for
-standard input.
+`normal-form` and `member` take a basis plus either `--poly` or
+`--poly-file`. The latter contains one polynomial. At most one source reads
+standard input. Use an attached value for an expression beginning with a
+minus sign, such as `--poly=-x` or `--reduce=-x`.
 
-```
-sylv gb [FILE] [--in-format F] [--out-format F] [-o PATH]
-        [--modulus P | --rationals] [--backend f4|classic] [--threads N]
-        [--stop unchanged|contains-input] [--extra-primes N]
-        [--timeout SECS] [--memory BYTES]
-        [--certified] [--certificate PATH] [--report]
-```
+`gb --check-equality` checks a rational result against its generators.
+The five query commands accept the option over either domain. A supplied
+basis must come from a JSON record with the original generators. A command
+that computes a basis checks it against the input of that computation.
+The exact check emits no certificate.
 
-```
-sylv normal-form --basis BASIS_FILE [--basis-format F]
-        (--poly TEXT | --poly-file FILE [--in-format F])
-        [--out-format F] [-o PATH] [--modulus P | --rationals]
-        [--timeout SECS] [--memory BYTES]
-```
+`--verify-certificate` checks the attached certificate of a supplied basis.
+`quotient`, `dim`, and `hilbert` require `--from-basis` with this option.
+The verifier applies its default caps as well as the command's time and
+memory limits. The option conflicts with `--check-equality`.
 
-```
-sylv hilbert [FILE] [--in-format F] [-o PATH]
-        [--modulus P | --rationals] [--from-basis]
-        [--backend f4|classic] [--threads N]
-        [--stop ...] [--extra-primes N] [--timeout SECS] [--memory BYTES]
+### 8.3 Certificates and Lean receipts
 
-sylv quotient [FILE] [--in-format F] [--out-format text] [-o PATH]
-        [--modulus P | --rationals] [--from-basis]
-        [--backend f4|classic] [--threads N]
-        [--stop ...] [--extra-primes N] [--timeout SECS] [--memory BYTES]
-        [--standard-monomials] [--dimension]
-        [--matrix POLY] [--characteristic POLY] [--minimal POLY]
+`gb --certified` computes a basis and accepts it with the independent
+verifier before printing it. `--certificate PATH` also writes the accepted
+certificate and implies `--certified`. Prime-field certificates use v1 for
+the classic backend and v2 for F4. Rational certificates use v3.
+`certify` can certify a supplied rational basis with `--basis`.
 
-sylv verify CERT [--max-bytes N] [--timeout SECS] [--out-format F] [--quiet]
-```
+`verify` accepts raw certificate bytes or a JSON record with an attached
+certificate. It verifies the bytes and matches the record's ordered input
+and basis. `--against INPUT` compares the certificate's ordered input
+with another source. Zero and duplicate generators retain their positions.
+The comparison uses the coefficient domain and variable positions.
+Raw certificates carry no variable names. `--max-bytes`, `--max-work-units`, and `--timeout` bound
+verification. A work cap gives no verdict. `--quiet` suppresses standard
+output and status messages. It honors `--output`. `--json` writes a `sylv-verify-v1`
+report after all requested checks pass.
 
-`normal-form` takes the basis and the polynomial from separate sources,
-each with its own format flag, and never from one positional argument.
-Both must parse in the same ring, and a mismatch is a usage error. At
-most one of the two sources reads standard input, since one stream cannot
-carry two independently parsed inputs. `--poly-file` holds exactly one
-polynomial; a second one is a usage error. The basis file goes through
-`GroebnerBasis::from_polynomials` (section 5), so a file that is not a
-reduced Gröbner basis is rejected with the check that failed, and not
-silently used.
+`lean` reads a saved JSON result and emits Lean source on demand.
+Computation does not require Lean. The default `ideal` claim writes
+polynomial identity proofs. `--claim points` enumerates a bounded
+prime-field grid. `--reduce` adds a normal-form statement. The point
+claim's optional `--max-points` defaults to 4096 and applies only to that
+claim. Generated source must be compiled in Lean. A receipt does not prove
+that a list is a Gröbner basis.
 
-`hilbert` computes a basis from generators by default. With
-`--from-basis` it reads a basis and checks it the same way, and then
-`--backend`, `--threads`, `--stop`, and `--extra-primes` describe a
-computation that does not happen, so passing any of them with
-`--from-basis` is a usage error. Its output is not a polynomial system,
-so it has no `--out-format` and writes its own schema: a `series:` line
-with the numerator coefficients low degree first, a
-`denominator_power:` line, a `dimension:` line, and a `multiplicity:`
-line, with `dimension: none` for the unit ideal.
+### 8.4 Exit status
 
-`--certificate` implies `--certified`; passing `--certified` without
-`--certificate` runs the certified path and writes no file, which is
-still a stronger claim about the printed basis.
-
-`quotient` computes a basis, or checks one with `--from-basis`, and then
-builds its finite quotient algebra. A positive-dimensional leading ideal
-is rejected. With no operation flag, it prints the vector-space dimension
-and standard monomials. `--matrix`, `--characteristic`, and `--minimal`
-apply the named polynomial to the quotient. The command requires labeled
-text output.
-
-Ring resolution is per command, not per file, because `normal-form` reads
-two files and they must land in one ring. Three rules, in order:
-
-1. Every source that carries a ring (`ms`, `text`) must name the same
-   one. A disagreement is a usage error.
-2. If any source carries a ring, that ring is the command's, a `syl`
-   source inherits it, and `--modulus` or `--rationals` is a usage error.
-3. If no source carries a ring, exactly one of `--modulus` and
-   `--rationals` is required.
-
-So a `syl` basis with a `text` polynomial is legal and takes its ring
-from the `text` file, which the earlier draft made impossible to express.
-Standard input with no `--in-format` defaults to `text`; an unknown
-extension is a usage error rather than a guess. `--stop` and
-`--extra-primes` describe the rational path only, so passing either with
-a prime-field ring is a usage error, in the same way the Python bindings
-reject a rational keyword on a prime-field ideal (section 9.2).
-
-`--timeout` covers the whole command, not one library call. The binary
-takes an instant when it starts and passes the remaining time to each
-call it makes, so reading a basis, checking it, and reducing against it
-share one deadline. A command whose remaining time reaches zero exits 3.
-
-### 8.3 Formats
-
-- `ms`, the msolve input format: a line of comma-separated variable
-  names, a line with the characteristic (`0` for `Q`), then the
-  polynomials, comma-separated. It is msolve's format, not Singular's:
-  Singular reads the polynomial expressions only after the harness wraps
-  them in a ring declaration, and section 11.4 owns that wrapper.
-- `syl`, the benchmark format under `benchmarks/gb-comparison/inputs`: a
-  line with the variable count, then one polynomial per line, terms
-  separated by `;`, each term a coefficient and one exponent per
-  variable, separated by `,`. It carries no ring. Variables are named
-  `x1 .. xn`, which is the convention `gen.py` uses in every other
-  format it writes; the sylvester runner under
-  `benchmarks/gb-comparison/runner` uses the same names. Names change
-  nothing about grevlex or the computed basis, only the text. A rational
-  coefficient is written
-  `a/b` in the coefficient field; the generator writes integers only, so
-  reading stays a superset of what it writes.
-- `text`, the crate's own syntax: a `# vars:` line, a `# modulus:` or
-  `# coefficients: rationals` line, then one polynomial per line in the
-  syntax `parse_polynomial` reads and `Display` writes. It is the default
-  output format and it round trips through `sylv` itself.
-- `json`, a `sylv-result-v1` computation record. It stores the ring, input,
-  basis, producer's provenance claim, and optional certificate bytes. The
-  reader validates the schema and ring metadata but does not trust the
-  claim or certificate. JSON output is available for Gröbner basis results;
-  quotient, Hilbert, and dimension output use their labeled text schemas.
-
-### 8.4 Certificates, verification output, and exit codes
-
-`sylv gb --certified --certificate out.cert` runs the certified path and
-writes the accepted certificate bytes, both formats, with no encoding
-step. Over `Q` the flag first was a usage error naming the domain (exit 2).
-It now runs the certified path and writes `sylv-gb-cert-v3` bytes.
-
-`sylv verify out.cert` runs a verifier on bytes it did not produce and
-never loads an engine. It dispatches on the magic: v3 bytes go to
-`verify::verify_rational_with_limits`, and other bytes go to
-`verify::verify_with_limits`. `--max-bytes` applies before the
-file is read: the reader takes at most `max + 1` bytes, from a file or
-from standard input, and rejects anything longer without allocating past
-the cap. What the command can print is limited by what a certificate
-carries: `VerifiedGb` gives the modulus, the variable count, the input,
-and the basis, and no variable names, because names are in neither
-schema. So `verify` prints the basis under the synthetic names
-`x1 .. xn`, and says on standard error that the names are synthetic. The
-notice goes to standard error and not into the output, because a header
-line would corrupt `ms` and `syl` output for the next tool that reads it.
-`--quiet` prints nothing and reports through the exit code alone.
+The binary reserves status codes for scripts.
 
 | code | meaning |
 |---|---|
-| 0 | success; for `normal-form` a remainder was printed, for `verify` the bytes were accepted |
-| 1 | the verifier rejected untrusted certificate bytes, or rejected a certificate on a finding that refutes the candidate |
-| 2 | usage, input, or an operation the domain does not offer; a supplied basis that fails a shape or Gröbner check (`BasisError::{RingMismatch, ZeroPolynomial, NotMonic, NotSorted, NotInterreduced, NotGroebner}`), since that is bad input |
-| 3 | a resource or structural limit: any `ComputeError`, `NormalFormError::{ExponentLimit, Timeout, MemoryLimitExceeded}`, `BasisError::{ExponentLimit, Timeout, MemoryLimitExceeded}`, `HilbertError`, a verifier cap or deadline, writer exhaustion |
-| 4 | an internal defect: the crate wrote a certificate its own verifier rejected on a finding that no candidate explains, an emitter fault, or an input mismatch on the certified path |
-| 5 | an input or output failure: a file that cannot be read or written, or a broken pipe |
-| 6 | an inconclusive result: certification over `Q` neither confirmed nor refuted the candidate (`Inconclusive`, `AuxiliaryRejected`) |
-
-Code 1 is reserved for untrusted bytes. A freshly written certificate
-that fails its own verifier is a defect in this crate, not an invalid
-input, and it exits 4 so a script cannot confuse the two.
-
-`--report` writes the counters to standard error, one per line, so the
-basis on standard output stays parseable.
+| 0 | operation completed |
+| 1 | certificate rejection, verification mismatch, a refuted certification candidate, or a receipt claim rejected during export |
+| 2 | usage, input, or unsupported operation error |
+| 3 | timeout, memory exhaustion, structural limit, or verifier cap |
+| 4 | internal certificate or emitter defect |
+| 5 | file, output, or broken-pipe failure |
+| 6 | inconclusive rational certification |
 
 ## 9. Python bindings
 
-### 9.1 Crate, package, and layout
+### 9.1 Package and build
 
-`crates/sylvester-py`, `publish = false`, `crate-type = ["cdylib"]`,
-depending on `sylvester` and on pyo3 with features `extension-module`,
-`abi3-py310`, `num-bigint`, and `num-rational`. The pyo3 requirement is
-`"=0.23.5"`, an exact pin rather than the caret default, because the GIL
-release call this document specifies is `Python::allow_threads`, which a
-later pyo3 renames. Changing the pin is a decision with binding-wide
-consequences, so it is an exact requirement rather than a version bump.
+`crates/sylvester-py` builds the `sylvester` extension with maturin.
+The binding pins pyo3 to `=0.23.5` and uses `abi3-py310`. The package
+keeps the Python shim, type stubs, and `py.typed` marker under
+`python/sylvester`. The distribution remains a GitHub release artifact
+while its private classifier is present. The
+[Python README](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-py/README.md) is the canonical API
+reference.
 
-`pyproject.toml` uses the maturin backend, with the build requirement
-`maturin>=1.12,<2`, the distribution name `sylvester`, the crate's version,
-`requires-python = ">=3.10"` to match `abi3-py310`, the package's license
-metadata, and the mixed layout:
-
-```toml
-[tool.maturin]
-python-source = "python"
-module-name = "sylvester._sylvester"
-```
-
-`python/sylvester/__init__.py` re-exports from `sylvester._sylvester`
-next to `__init__.pyi` and `py.typed`. The cost is one shim that lists
-every export, and a test asserts the shim and the extension export the
-same names.
-
-Build and test with:
+For a checkout, build and test with:
 
 ```
-cd crates/sylvester-py && maturin develop --release
+cd crates/sylvester-py
+maturin develop --release
 python -m pytest tests
 ```
 
-Release tags build wheels and a source distribution for the GitHub release.
-The Rust crate has `publish = false`. The Python metadata carries the private
-classifier, and the release process does not upload to PyPI.
+### 9.2 Typed surface and provenance
 
-### 9.2 The surface
+`PolynomialRing.prime_field(p, variables)` and
+`PolynomialRing.rationals(variables)` create immutable rings.
+`ring.ideal` creates an ideal over that ring. Polynomial operators use the
+default unbounded budget. Methods such as `add`, `mul`, `pow`,
+`normal_form`, and `divide` accept `timeout` and `memory_limit`
+keywords. Coefficients cross as `int` over `F_p` and
+`fractions.Fraction` over `Q`.
 
-The domain is known only at run time in Python, so each Rust pair collapses to
-one Python class holding an enum, the same boundary cost as the CLI. The
-[Python package README](../crates/sylvester-py/README.md) documents the
-current method and attribute surface. The paragraphs below record the domain,
-budget, and provenance semantics that shape that surface.
+`Ideal.groebner_basis` accepts `backend`, `threads`, `timeout`, and
+`memory_limit`. Rational calls also accept `stop` and `extra_primes`.
+`stop` defaults to `"contains_input"`. `groebner_basis_with_report`
+returns the basis and a typed report. `GroebnerBasis.from_polynomials`
+validates a supplied reduced basis. Membership uses `basis.contains(f)`.
+Python's sequence membership remains a polynomial-list lookup.
 
-`Polynomial.terms()` returns `list[tuple[Coefficient, list[int]]]`,
-largest monomial first, where `Coefficient` is `int` over `F_p` and
-`fractions.Fraction` over `Q`. `ring.polynomial(terms)` accepts the same
-shape and also `int`, `Fraction`, and `(numerator, denominator)` pairs
-for the coefficient. Exponents cross as `list[int]`. numpy is not a
-dependency: the arrays are short, ragged, and not numeric matrices.
+Over `F_p`, `groebner_basis_certified` returns a
+`CertifiedGroebnerBasis`. Over `Q`, it returns a
+`CertifiedRationalBasis`. `Ideal.certify_basis` certifies a supplied
+rational candidate. The certificate is accepted by the isolated verifier
+before the value is returned. The verifier establishes the certificate's
+statement for its own ordered lists. It does not certify the heuristic
+driver.
 
-`ComputeOptions` does not cross. The compute methods take keywords, all
-defaulting to `None`, so an omitted argument is distinguishable from an
-explicit one:
-`backend=None`, `timeout=None` (seconds, float), `memory_limit=None`,
-`threads=None`, `stop=None` (`"unchanged"` or `"contains_input"`), and
-`extra_primes=None`. `stop=None` selects `ContainsInput`; the other omitted
-values use the Rust defaults. A rational keyword passed to a prime-field
-ideal is a `ValueError`, not a silent no-op. A wrong keyword value is a
-`ValueError` naming the accepted set.
+`Ideal.check_basis_equality` performs the exact library check over either
+domain and returns an `EqualityCheck`.
+`ResultEnvelope.from_checked_rational` records the successful rational
+equality claim. `ResultEnvelope.from_prime`, `from_rational`,
+`from_certified`, `from_certified_rational`, `from_json`, and
+`to_json` support saved computations. Loading a record keeps its
+provenance claim untrusted. `check_prime`, `check_rational`,
+`verify_prime`, and `verify_rational` recheck the relevant data.
+Verifier caps include bytes, work units, intermediate bytes, and live bytes.
 
-`GroebnerBasis` is sequence-like, so `f in G` would read as "is `f` one
-of the listed polynomials". Ideal membership is `G.contains(f)`, and
-`__contains__` is not implemented, because a wrong answer there would be
-silent.
+`ResultEnvelope.lean_receipt` turns a saved computation into Lean source
+on demand. `claim="ideal"` proves ideal equality,
+`claim="points"` emits a bounded prime-field classification, and
+`reduce` adds a reduction theorem. The proof agent or mathematician
+compiles the source separately.
 
-Semantics the classes need, none of which has an obvious default: every
-wrapper is immutable; `__getitem__` accepts negative indices and slices,
-and a slice returns a `list`; `__iter__` yields owned clones;
-`__hash__` on `Polynomial` and `PolynomialRing` hashes content, so two
-equal rings built separately hash equally; `lift` returns a dict of the
-`ModularLift` fields with `established` as `"unchanged"` or
-`"contains_input"`, returns `None` for a rational basis that came from
-`from_polynomials`, and raises `ValueError` on a prime-field basis, which
-is the runtime image of a method that does not exist in Rust.
+### 9.3 Errors, cancellation, and the GIL
 
-`timeout` is validated before it becomes a `Duration`: a negative, an
-infinite, or a NaN float is a `ValueError` naming the argument, not a
-saturating conversion.
+All named exceptions inherit `SylvesterError`. Bad rings, parsed input,
+basis shape, records, and invalid certificates map to `ValueError`
+subclasses. `Timeout` and `MemoryLimitExceeded` inherit
+`BudgetExhausted`. Structural and verifier caps map to
+`LimitExceeded`. `Inconclusive` reports a rational candidate that no
+tried prime confirmed or an auxiliary basis that failed.
+`InternalDefect` reports a contradiction in the writer, verifier
+boundary, or engine. `BasisError` carries the failing index or
+critical-pair positions when available. Limit and exhaustion errors say
+nothing about ideal equality.
 
-### 9.3 Errors and the GIL
+Budgeted calls release the GIL around Rust work. Main-thread calls poll
+pending Python signals and turn Ctrl-C into cancellation before joining the
+worker. Background-thread calls still enforce supplied budgets, but signal
+polling is a no-op. Rust ring, polynomial, ideal, and basis values remain
+`Send + Sync`, and the binding checks those bounds at compile time.
 
-Bad input is `ValueError`, an exhausted budget is a `BudgetExhausted`
-subclass of `RuntimeError`, and a defect inside the crate is a distinct
-`RuntimeError` subclass. Wrapped errors are classified by their inner value:
-`CertifyError` carries `Engine(ComputeError)`, `WriterExhausted`, and
-`VerifierExhausted(VerifyError)`, and each inner value selects the Python
-exception. Ring, parser, basis-shape, and rejected-certificate errors map to
-`ValueError`. `Timeout` and `MemoryLimitExceeded` subclass
-`BudgetExhausted`; degree, exponent, table, prime, and verifier-cap limits map
-to `LimitExceeded`; internal contradictions map to `InternalDefect`. A
-`BasisError` retains `index`, `left`, and `right` where available. Asking
-`Ideal(rationals).groebner_basis_certified` first raised `ValueError`
-naming the domain. It now returns a `CertifiedRationalBasis`.
-
-`sylvester.verify` returns `VerifiedGroebnerBasis`, a class distinct from
-`GroebnerBasis`, with `input`, `basis`, `modulus`, and `nvars`. Its
-polynomials use the synthetic names `x1 .. xn`, for the reason section
-8.4 gives, and the class documents it.
-
-Every method with a budget converts Python values while holding the GIL, then
-borrows immutable Rust inputs or moves owned values into a joined worker. The
-binding releases the GIL around the Rust work with `Python::allow_threads`. A
-`PyRef` or a borrowed buffer cannot cross into the released region. Calls
-originating on the main Python thread poll pending signals with
-`Python::check_signals`; Ctrl-C cancels the worker, and the binding joins it
-before raising `KeyboardInterrupt`. `check_signals` is a no-op for calls
-originating on a background Python thread. Those calls still enforce any
-supplied `timeout` and `memory_limit` and join the worker, but Ctrl-C is not
-propagated through them. Use `timeout` to bound a background call.
-
-The existing invariants make the release sound: `PolynomialRing`, `Ideal`,
-`Polynomial`, and `GroebnerBasis` are `Send + Sync`, the compute methods take
-`&self` and return owned values, and no error borrows from the ring.
-A static assertion in the binding crate fails the build if any of those
-types stops being `Send + Sync`. A pytest case starts a computation in
-one thread and passes a `threading.Event` back and forth with the main
-thread, so it proves progress by synchronization and not by a wall clock
-threshold.
 
 ## 10. Workspace, module tree, dependencies
 
-The root package stays the library and becomes the workspace root. No
-file under `src/` moves.
+The root package is the Rust library. The workspace also contains
+`crates/sylvester-cli` and `crates/sylvester-py`. The benchmark runner
+in `benchmarks/gb-comparison/runner` is excluded from the workspace so
+it keeps its own `Cargo.lock`.
 
-One exclusion is required, not optional. `benchmarks/gb-comparison/runner`
-is a package (`sylv-runner`) with its own manifest and its own
-`Cargo.lock`, and it depends on the library by path. Once the root is a
-workspace, Cargo treats it as a member of that workspace unless the root
-manifest says otherwise, and it loses its independent lock file, which
-the benchmark protocol relies on. The root manifest therefore lists it
-under `[workspace] exclude`.
+The rational driver lives in `src/compute/modular/`.
 
-```
-Cargo.toml                     # [package] sylvester + [workspace] members and exclude
-src/
-  lib.rs  ring.rs  poly.rs  ideal.rs  certificate.rs
-  ring/field.rs                # Felt public, PrimeOps
-  ring/rational.rs             # new: RationalOps, clear denominators, mod-p image
-  normal_form.rs               # new
-  hilbert.rs                   # new
-  compute/mod.rs  classic.rs  interreduce.rs  signature.rs  f4/*
-  cert/*  verify/*             # unchanged apart from prime-field signatures
-```
+| File | Responsibility |
+| --- | --- |
+| `mod.rs` | Prime waves, votes, and stopping rules. |
+| `primes.rs` | Deterministic descending sequence of usable primes. |
+| `crt.rs` | Sorted residues for the winning category. |
+| `reconstruct.rs` | Rational reconstruction under the bounds of section 3.6. |
+| `check.rs` | T1 and T2 of section 3.7. |
 
-The modular driver is five files, one job each:
+The engines use `num-bigint`, `num-integer`, `num-rational`, and
+`num-traits`. The verifier imports none of them. `tests/isolation.rs`
+checks the boundary in both directions.
 
-```
-  compute/modular/mod.rs          # the driver of section 3.1
-  compute/modular/primes.rs       # the sequence of section 3.2
-  compute/modular/crt.rs          # the accumulator of section 3.4
-  compute/modular/reconstruct.rs  # the lift of section 3.6
-  compute/modular/check.rs        # T1 and T2 of section 3.7
-crates/sylvester-cli/src/{main.rs, format/{json,ms,syl,text}.rs}
-crates/sylvester-cli/tests/cli.rs
-crates/sylvester-py/{src/lib.rs, python/sylvester/*, tests/*}
-```
-
-New dependencies of the library: `num-bigint`, `num-rational`,
-`num-integer`, and `num-traits`. New dependencies of the new crates:
-`clap` and `pyo3`. The verifier gains no dependency and imports none of
-the new modules; `tests/isolation.rs` keeps checking that, and its
-forbidden list grows by `crate::compute::modular`, `crate::normal_form`,
-and `crate::hilbert`.
-
-## 11. Test and benchmark plan
+## 11. Tests and benchmarks
 
 ### 11.1 Rationals
 
-- **Reconstruction, by contract.** Property tests assert the contract of
-  section 3.6, not an intent: any returned pair is reduced, inside both
-  bounds, and congruent; when the true fraction is inside the bounds, it
-  is the one returned; when it is outside, a different in-bounds pair is
-  a correct result, and only an out-of-contract pair fails. Named cases:
-  `r = 0`, `b = 1`, negative numerators, and `M` on both sides of
-  `2 A B`.
-- **CRT.** Property test against a direct big-integer solve, including
-  monomials that appear only in later runs and elements whose support
-  changes between runs.
-- **The vote.** `F = { x + y, x + (p + 1) y }` of section 3.3, with the
-  prime `p` injected through a crate-private test hook, asserts that the
-  category with leading ideal `(x)` loses once the later primes arrive,
-  that the accumulator is rebuilt and the confirmation counter resets
-  when prevalence changes, and that the skip and discard counters read
-  what happened. A second case, built from a leading coefficient
-  divisible by the injected prime, exercises the pre-run skip.
-- **Exact oracle.** A Buchberger implementation over `BigRational` in
-  `tests/rational.rs`, self-contained, run against the multimodular path
-  on random small systems and on the small members of the fixed families,
-  sized so at least one case makes the vote and the support union do real
-  work.
-- **Fresh-prime differential.** On the larger families, the lifted basis
-  is reduced modulo a prime the run did not use and compared with a
-  prime-field run over that prime. This repeats the production heuristic,
-  so it is a regression test and not an oracle, and the plan says so.
-- **Failure policy.** A prime run driven into `Timeout` and one driven
-  into `ExponentLimit` both surface as themselves, not as a discarded
-  prime. A run driven into the per-run memory share succeeds on the
-  single retry of section 3.8.
-- **Determinism.** For runs that succeed, byte-identical rational bases
-  and identical `ModularLift` counters at 1, 2, 8, and 16 threads, and
-  across two fresh processes.
+[Reconstruction tests](../src/compute/modular/reconstruct.rs) check
+reducedness, both bounds, and congruence. A fraction inside the bounds
+must return unchanged. [CRT tests](../src/compute/modular/crt.rs) compare
+folds with a direct solution and check terms missing at one prime.
 
-### 11.2 Normal form, membership, Hilbert
+[Integration tests](../tests/rational.rs) use the first prime `p` of
+the production sequence. The system `{x + y, x + (p + 1) y}` loses a
+leading monomial modulo `p`. The vote changes as later primes arrive.
+A separate test uses a leading coefficient divisible by `p` and checks
+that the driver skips the prime before running F4.
 
-- Normal form is idempotent, is zero exactly on ideal members, and agrees
-  with the certified prime-field path where both apply.
-- The `x^65535 * y` case of section 5 returns
-  `NormalFormError::ExponentLimit` instead of a panic. The overflow is in
-  the tail multiply alone: the quotient monomial comes from an exponent
-  subtraction after divisibility holds, so it cannot overflow.
-  `Monomial::checked_mul` is tested directly for its own overflow.
-- `from_polynomials` rejects a non-monic list, an unsorted list, a
-  non-interreduced list, and a list that fails T2, each with its own
-  variant, and accepts a basis the certified path produced.
-- Membership properties run against a basis an oracle or a certificate
-  has confirmed, so a defect in the basis cannot pass as a property of
-  membership. For random cofactors `h_i`, `sum h_i g_i` is a member; a
-  random low-degree polynomial is compared with the oracle rather than
-  assumed to be a non-member.
-- Hilbert numerators on hand-checked monomial ideals, including
-  `L = (x, y z)`, which loops under a pivot rule without the restriction
-  of section 6.2, and against the count of standard monomials up to
-  degree 8 for random monomial ideals in 3 and 4 variables.
-- Dimension against Singular's `dim(std(I))` on the harness families,
-  committed as fixtures, plus the unit ideal, the zero ideal, and a
-  principal ideal.
-- One homogeneous case where the series is the ideal's own Hilbert
-  series, and one inhomogeneous case where it is not, asserted through
-  the first-difference relation of section 6.1 rather than by equality.
+The same suite checks the exact Buchberger oracle, reference bases from
+Singular, a fresh prime, and the retry after a worker exhausts its share.
+It compares the printed basis and `ModularLift` counters at 1, 2, 8, and
+16 threads. [Equality tests](../tests/rational_equality.rs) include a
+proper ideal with the false candidate `{1}`.
+
+### 11.2 Normal form, membership, and Hilbert series
+
+[Normal form tests](../tests/normal_form.rs) cover idempotence,
+membership, and rejection of invalid bases. Dividing `x^65535*y` by
+`x^65535 + y^65535` needs the tail term `y^65536`. The division returns
+`NormalFormError::ExponentLimit`. [Division tests](../tests/division_oracle.rs)
+check explicit quotients and rebuild the dividend over both domains.
+
+[Hilbert tests](../tests/hilbert.rs) compare coefficients with direct
+counts of standard monomials in three and four variables. They cover
+the pivot case `(x, y z)`, the zero and unit ideals, and the distinction
+between homogeneous and affine Hilbert functions.
 
 ### 11.3 CLI and Python
 
-- Golden tests under `crates/sylvester-cli/tests/cli.rs`, so the binary
-  is reachable through `CARGO_BIN_EXE_sylv` inside its own package. For
-  each subcommand and each format: a committed input, a committed
-  expected standard output, and the expected exit code. A `--certified`
-  run writes a certificate that a second invocation of `sylv verify`
-  accepts; a flipped byte makes that invocation exit 1. A rational
-  `--certified` run exits 2. An unwritable output path exits 5.
-- pytest: one module per surface area (ring and polynomial, ideal and
-  basis, rationals, certificates, Hilbert), the error mapping of section
-  9.3 asserted row by row including the wrapped variants,
-  `sylvester.__version__` equal to the crate version, the stub and
-  extension export lists equal, and the GIL case of section 9.3.
+[CLI tests](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-cli/tests/cli.rs) invoke the built
+binary. They cover both kinds of v3 certification, input matching,
+rejection of corrupted certificates, saved queries, and output failures.
+The [Python suite](https://github.com/t0rsion/sylvester/tree/main/crates/sylvester-py/tests) checks the extension,
+type stubs, exceptions, and GIL release. The optional
+[Lean check](../scripts/check-lean.sh) compiles receipts, inspects theorem
+axioms, and checks that Lean rejects altered conclusions.
 
 ### 11.4 Benchmarks
 
-`benchmarks/gb-comparison` gains rational cells for the small members of
-the four families over `Q`, under the protocol of the prime-field cells:
-full canonical output comparison, pinned cores, recorded repetitions,
-recorded versions and full command lines.
-
-Each reference tool needs an invocation that emits a lifted rational
-basis. The harness uses msolve 0.10.1 with `-g 2` over `Q`.
-Singular over `Q`, through both `std` and `modStd`, and Groebner.jl over
-`Rational{BigInt}` are the other references known to produce one.
-
-`sylv-runner` gains a rational mode. Every number in `README.md`,
-`CHANGELOG.md`, or `KNOWN_ISSUES.md` comes from the record, copied,
-never typed.
+The [comparison harness](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md) compares
+rational results with Singular, msolve, and Groebner.jl. The
+[paired protocol](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-paired/PROTOCOL.md)
+compares Sylvester revisions and separates computation time from CLI
+wall time. The rational lift and the lift with an exact equality check
+have separate rows.
 
 ## Design corrections
 

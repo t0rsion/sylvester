@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::compute::{Budget, ComputeLimits, verifier_limits};
-use crate::rational_certify::same_poly as same_rational_poly;
-use crate::ring::{PolynomialRing, PrimeField, Rationals};
+use crate::compute::{Budget, ComputeLimits, RunError, same_prime_poly, verifier_limits};
+use crate::rational_certify::{same_poly as same_rational_poly, verified_rational_bytes};
+use crate::ring::{Domain, PolynomialRing, Rationals};
 use crate::verify::{self, Limits, VerifiedGb, VerifiedRationalGb};
 
 use super::{EnvelopeDomain, EnvelopeError, ResultEnvelope, check};
@@ -17,21 +17,15 @@ impl ResultEnvelope {
     /// must share the same flag. Variable names label the certificate's
     /// ordered variables; certificates store their count, not their names.
     pub fn verify_prime(&self, caps: &Limits, budget: Budget) -> Result<VerifiedGb, EnvelopeError> {
-        let limits = ComputeLimits::of_budget(&budget);
-        self.verify_prime_with_limits(caps, &limits)
-    }
-
-    pub(super) fn verify_prime_with_limits(
-        &self,
-        caps: &Limits,
-        limits: &ComputeLimits,
-    ) -> Result<VerifiedGb, EnvelopeError> {
-        let held = self.heap_bytes_with_limits(limits)?.saturating_mul(2);
+        let limits = &operation_limits(caps, budget)?;
+        let held =
+            self.heap_bytes_with_limits(limits)?.saturating_add(
+                PolynomialRing::<crate::PrimeField>::allocation_bytes(self.variables()),
+            );
         check(limits, held)?;
-        self.check_header()?;
         let ring = self.prime_ring()?;
         let bytes = self.certificate_bytes()?;
-        let caps = combined_caps(caps, limits, bytes.len(), held, ring.nvars())?;
+        let caps = combined_caps(caps, limits, bytes.len(), held, ring.nvars());
         let verified =
             verify::verify_with_limits(bytes, &caps).map_err(EnvelopeError::Verification)?;
         self.match_verified(&ring, &verified, limits, held)?;
@@ -53,33 +47,14 @@ impl ResultEnvelope {
         caps: &Limits,
         budget: Budget,
     ) -> Result<VerifiedRationalGb, EnvelopeError> {
-        let limits = ComputeLimits::of_budget(&budget);
-        self.verify_rational_with_limits(caps, &limits)
-    }
-
-    pub(super) fn verify_rational_with_limits(
-        &self,
-        caps: &Limits,
-        limits: &ComputeLimits,
-    ) -> Result<VerifiedRationalGb, EnvelopeError> {
-        // The verifier widens the ring by one variable for affine input.
-        self.verify_rational_wide(caps, limits, 1)
-    }
-
-    /// Verify with `extra` variables added to the ring width that prices
-    /// the verifier caps. Certification prices kind 0 at zero.
-    pub(super) fn verify_rational_wide(
-        &self,
-        caps: &Limits,
-        limits: &ComputeLimits,
-        extra: usize,
-    ) -> Result<VerifiedRationalGb, EnvelopeError> {
-        let held = self.heap_bytes_with_limits(limits)?.saturating_mul(2);
+        let limits = &operation_limits(caps, budget)?;
+        let held = self.heap_bytes_with_limits(limits)?.saturating_add(
+            PolynomialRing::<Rationals>::allocation_bytes(self.variables()),
+        );
         check(limits, held)?;
-        self.check_header()?;
         let ring = self.checked_rational_ring()?;
         let bytes = self.certificate_bytes()?;
-        let caps = combined_caps(caps, limits, bytes.len(), held, ring.nvars() + extra)?;
+        let caps = combined_caps(caps, limits, bytes.len(), held, ring.nvars() + 1);
         let verified = verify::verify_rational_with_limits(bytes, &caps)
             .map_err(EnvelopeError::Verification)?;
         self.match_verified_rational(&ring, &verified, limits, held)?;
@@ -88,7 +63,7 @@ impl ResultEnvelope {
     }
 
     fn checked_rational_ring(&self) -> Result<PolynomialRing<Rationals>, EnvelopeError> {
-        if !matches!(self.domain, EnvelopeDomain::Rationals) {
+        if !matches!(*self.domain(), EnvelopeDomain::Rationals) {
             return Err(EnvelopeError::Format(
                 "a rational certificate needs a rational record".into(),
             ));
@@ -106,12 +81,24 @@ impl ResultEnvelope {
         if ring.nvars() != verified.nvars() {
             return Err(EnvelopeError::CertificateMismatch);
         }
-        let held = held.saturating_add(verified_rational_bytes(verified, limits)?);
+        let held =
+            held.saturating_add(verified_rational_bytes(verified, limits).map_err(super::stopped)?);
         check(limits, held)?;
-        let mut parsing = limits.clone();
-        parsing.memory = parsing.memory.map(|cap| cap.saturating_sub(held));
-        match_rational_polynomials(ring, &self.input, verified.input(), &parsing)?;
-        match_rational_polynomials(ring, &self.basis, verified.basis(), &parsing)?;
+        let parsing = super::equality::residual_limits(limits, held)?;
+        match_polynomials(
+            ring,
+            self.input(),
+            verified.input(),
+            &parsing,
+            same_rational_poly,
+        )?;
+        match_polynomials(
+            ring,
+            self.basis(),
+            verified.basis(),
+            &parsing,
+            same_rational_poly,
+        )?;
         check(limits, held)
     }
 
@@ -121,9 +108,9 @@ impl ResultEnvelope {
     }
 
     fn prime_ring(&self) -> Result<PolynomialRing, EnvelopeError> {
-        match self.domain {
+        match *self.domain() {
             EnvelopeDomain::PrimeField { modulus } => {
-                PolynomialRing::prime_field(modulus, &self.variables).map_err(EnvelopeError::Ring)
+                PolynomialRing::prime_field(modulus, self.variables()).map_err(EnvelopeError::Ring)
             }
             EnvelopeDomain::Rationals => Err(EnvelopeError::Format(
                 "a rational record has no prime-field certificate. Use verify_rational".into(),
@@ -143,19 +130,31 @@ impl ResultEnvelope {
         }
         let held = held.saturating_add(verified_bytes_with_limits(verified, limits)?);
         check(limits, held)?;
-        let mut parsing = limits.clone();
-        parsing.memory = parsing.memory.map(|cap| cap.saturating_sub(held));
-        match_polynomials(ring, &self.input, verified.input(), &parsing)?;
-        match_polynomials(ring, &self.basis, verified.basis(), &parsing)?;
+        let parsing = super::equality::residual_limits(limits, held)?;
+        match_polynomials(
+            ring,
+            self.input(),
+            verified.input(),
+            &parsing,
+            same_prime_poly,
+        )?;
+        match_polynomials(
+            ring,
+            self.basis(),
+            verified.basis(),
+            &parsing,
+            same_prime_poly,
+        )?;
         check(limits, held)
     }
 }
 
-fn match_polynomials(
-    ring: &PolynomialRing,
+fn match_polynomials<D: Domain, V>(
+    ring: &PolynomialRing<D>,
     expressions: &[String],
-    accepted: &[verify::Poly],
+    accepted: &[V],
     limits: &ComputeLimits,
+    same: fn(&crate::Polynomial<D>, &V, &ComputeLimits) -> Result<bool, RunError>,
 ) -> Result<(), EnvelopeError> {
     check(limits, 0)?;
     if expressions.len() != accepted.len() {
@@ -165,88 +164,12 @@ fn match_polynomials(
         let polynomial = ring
             .parse_polynomial_with_limits(text, limits)
             .map_err(EnvelopeError::Expression)?;
-        if !same_polynomial(&polynomial, expected, limits)? {
+        super::retained_bytes_with_limits(&polynomial, limits)?;
+        if !same(&polynomial, expected, limits).map_err(super::stopped)? {
             return Err(EnvelopeError::CertificateMismatch);
         }
     }
     Ok(())
-}
-
-fn match_rational_polynomials(
-    ring: &PolynomialRing<Rationals>,
-    expressions: &[String],
-    accepted: &[verify::RationalPoly],
-    limits: &ComputeLimits,
-) -> Result<(), EnvelopeError> {
-    check(limits, 0)?;
-    if expressions.len() != accepted.len() {
-        return Err(EnvelopeError::CertificateMismatch);
-    }
-    for (index, (text, expected)) in expressions.iter().zip(accepted).enumerate() {
-        if index.is_multiple_of(crate::compute::TICK) {
-            check(limits, 0)?;
-        }
-        let polynomial = ring
-            .parse_polynomial_with_limits(text, limits)
-            .map_err(EnvelopeError::Expression)?;
-        if !same_rational_poly(&polynomial, expected) {
-            return Err(EnvelopeError::CertificateMismatch);
-        }
-    }
-    Ok(())
-}
-
-fn verified_rational_bytes(
-    verified: &VerifiedRationalGb,
-    limits: &ComputeLimits,
-) -> Result<usize, EnvelopeError> {
-    check(limits, 0)?;
-    let term_bytes = size_of::<verify::RationalTerm>()
-        .saturating_add(verified.nvars().saturating_mul(size_of::<verify::Exp>()));
-    let mut bytes = size_of::<VerifiedRationalGb>();
-    for (index, polynomial) in verified.input().iter().chain(verified.basis()).enumerate() {
-        if index.is_multiple_of(crate::compute::TICK) {
-            check(limits, bytes)?;
-        }
-        let coefficients = polynomial.terms().iter().fold(0usize, |sum, term| {
-            sum.saturating_add(
-                term.coeff().numerator_le_bytes().len() + term.coeff().denominator_le_bytes().len(),
-            )
-        });
-        bytes = bytes
-            .saturating_add(size_of::<verify::RationalPoly>())
-            .saturating_add(term_bytes.saturating_mul(polynomial.terms().len()))
-            .saturating_add(coefficients);
-    }
-    check(limits, bytes)?;
-    Ok(bytes)
-}
-
-fn same_polynomial(
-    polynomial: &crate::Polynomial<PrimeField>,
-    expected: &verify::Poly,
-    limits: &ComputeLimits,
-) -> Result<bool, EnvelopeError> {
-    let terms = polynomial.terms();
-    if terms.len() != expected.terms().len() {
-        return Ok(false);
-    }
-    let bytes = polynomial.retained_bytes();
-    for (index, ((coefficient, exponents), term)) in terms.zip(expected.terms()).enumerate() {
-        if index.is_multiple_of(crate::compute::TICK) {
-            check(limits, bytes)?;
-        }
-        if coefficient.value() != term.coeff()
-            || !exponents.iter().map(|&value| u32::from(value)).eq(term
-                .mono()
-                .exps()
-                .iter()
-                .copied())
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn verified_bytes_with_limits(
@@ -269,32 +192,13 @@ fn verified_bytes_with_limits(
     Ok(bytes)
 }
 
-/// Caps that leave the mapping of `verifier_limits` as the only bound, as
-/// certification runs it. The coefficient cap stays at its default.
-pub(super) fn certification_caps(limits: &ComputeLimits) -> Limits {
-    Limits {
-        max_bytes: usize::MAX,
-        max_polys: usize::MAX,
-        max_terms_per_poly: usize::MAX,
-        max_total_terms: usize::MAX,
-        max_entries: usize::MAX,
-        max_intermediate_bytes: usize::MAX,
-        max_pool_monomials: usize::MAX,
-        max_pool_entries: usize::MAX,
-        max_input_polys: usize::MAX,
-        max_nodes: usize::MAX,
-        max_comb_steps: usize::MAX,
-        max_trace_steps: usize::MAX,
-        max_basis: usize::MAX,
-        max_pairs: usize::MAX,
-        max_division_steps: usize::MAX,
-        max_total_division_steps: usize::MAX,
-        max_live_bytes: usize::MAX,
-        max_work_units: u64::MAX,
-        deadline: limits.deadline,
-        cancellation: limits.cancel.clone(),
-        ..Limits::default()
-    }
+/// The deadline and cancellation flag also apply while the accepted
+/// polynomials are matched to their saved expressions.
+fn operation_limits(caps: &Limits, budget: Budget) -> Result<ComputeLimits, EnvelopeError> {
+    let mut limits = ComputeLimits::of_budget(&budget);
+    limits.deadline = limits.deadline.into_iter().chain(caps.deadline).min();
+    limits.cancel = combine_flags(&limits.cancel, &caps.cancellation)?;
+    Ok(limits)
 }
 
 fn combined_caps(
@@ -303,13 +207,15 @@ fn combined_caps(
     certificate_len: usize,
     held: usize,
     nvars: usize,
-) -> Result<Limits, EnvelopeError> {
+) -> Limits {
     let mut result = caps.clone();
-    let mapped = verifier_limits(certificate_len, held, nvars, limits);
-    intersect_memory_caps(&mut result, &mapped);
-    result.deadline = result.deadline.into_iter().chain(mapped.deadline).min();
-    result.cancellation = combine_flags(&result.cancellation, &mapped.cancellation)?;
-    Ok(result)
+    if limits.memory.is_some() {
+        let mapped = verifier_limits(certificate_len, held, nvars, limits);
+        intersect_memory_caps(&mut result, &mapped);
+    }
+    result.deadline = limits.deadline;
+    result.cancellation = limits.cancel.clone();
+    result
 }
 
 fn combine_flags(
@@ -350,4 +256,46 @@ fn intersect_memory_caps(result: &mut Limits, other: &Limits) {
         max_live_bytes,
         max_work_units,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn explicit_verifier_caps_survive_an_unlimited_operation() {
+        let caps = Limits {
+            max_live_bytes: usize::MAX,
+            max_intermediate_bytes: usize::MAX,
+            max_terms_per_poly: 2,
+            ..Limits::default()
+        };
+        let unlimited = operation_limits(&caps, Budget::new()).unwrap();
+        let combined = combined_caps(&caps, &unlimited, 100, 0, 2);
+        assert_eq!(combined.max_live_bytes, usize::MAX);
+        assert_eq!(combined.max_intermediate_bytes, usize::MAX);
+        assert_eq!(combined.max_terms_per_poly, 2);
+
+        let bounded = operation_limits(&caps, Budget::new().memory_limit(4096)).unwrap();
+        let combined = combined_caps(&caps, &bounded, 100, 0, 2);
+        assert!(combined.max_live_bytes < 4096);
+        assert_eq!(combined.max_terms_per_poly, 2);
+    }
+
+    #[test]
+    fn the_verifier_stop_conditions_apply_during_record_matching() {
+        let caps = Limits {
+            cancellation: Some(Arc::new(AtomicBool::new(false))),
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..Limits::default()
+        };
+        let limits = operation_limits(&caps, Budget::new()).unwrap();
+        assert_eq!(limits.deadline, caps.deadline);
+        caps.cancellation
+            .as_ref()
+            .unwrap()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(check(&limits, 0), Err(EnvelopeError::Timeout));
+    }
 }

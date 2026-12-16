@@ -1,7 +1,6 @@
 """Certification over Q: `sylv-gb-cert-v3` and the isolated verifier."""
 
 import pytest
-
 import sylvester
 
 

@@ -101,6 +101,82 @@ fn staircase_coordinates_and_residue_arithmetic_follow_grevlex() {
 }
 
 #[test]
+fn mixed_monomial_staircases_match_brute_force() {
+    let ring = PolynomialRing::prime_field(1009, ["t", "z", "x", "y"]).unwrap();
+    let pure = [[3, 0, 0, 0], [0, 4, 0, 0], [0, 0, 3, 0], [0, 0, 0, 4]];
+    let mixed = [
+        [1, 0, 0, 2],
+        [2, 0, 0, 1],
+        [0, 1, 2, 0],
+        [0, 2, 0, 1],
+        [0, 0, 1, 2],
+        [1, 1, 1, 0],
+    ];
+    let grevlex = |&[t, z, x, y]: &[u16; 4]| (t + z + x + y, std::cmp::Reverse([y, x, z, t]));
+    let mut candidates = Vec::new();
+    for t in 0..pure[0][0] {
+        for z in 0..pure[1][1] {
+            for x in 0..pure[2][2] {
+                for y in 0..pure[3][3] {
+                    candidates.push([t, z, x, y]);
+                }
+            }
+        }
+    }
+    candidates.sort_unstable_by_key(grevlex);
+    let terms: Vec<_> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| (index as u64 + 1, row))
+        .collect();
+    let probe = ring.polynomial(terms.iter().copied()).unwrap();
+
+    for mask in 0..(1usize << mixed.len()) {
+        let mut leads = pure.to_vec();
+        leads.extend(
+            mixed
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &lead)| (mask & (1 << i) != 0).then_some(lead)),
+        );
+        let mut expected_rows = Vec::new();
+        let mut expected_coordinates = Vec::new();
+        for &(coefficient, row) in &terms {
+            if leads
+                .iter()
+                .all(|lead| lead.iter().zip(row).any(|(&a, b)| a > b))
+            {
+                expected_rows.push(row.to_vec());
+                expected_coordinates.push(Some(coefficient));
+            }
+        }
+
+        leads.sort_unstable_by_key(|lead| std::cmp::Reverse(grevlex(lead)));
+        let polynomials = leads
+            .into_iter()
+            .map(|lead| ring.polynomial([(1, lead)]).unwrap())
+            .collect();
+        let basis = GroebnerBasis::<sylvester::PrimeField>::from_polynomials(
+            &ring,
+            polynomials,
+            Budget::new(),
+        )
+        .unwrap();
+        let quotient = basis.finite_quotient(Budget::new()).unwrap();
+        assert_eq!(
+            quotient.standard_monomials(),
+            expected_rows.as_slice(),
+            "mixed generators {mask:#08b}",
+        );
+        assert_eq!(
+            values(quotient.coordinates(&probe, Budget::new()).unwrap()),
+            expected_coordinates,
+            "mixed generators {mask:#08b}",
+        );
+    }
+}
+
+#[test]
 fn multiplication_matrix_columns_are_normal_form_coordinates() {
     let ring = PolynomialRing::prime_field(101, ["x", "y"]).expect("the ring builds");
     let basis = checked_basis(&ring, &["x^2", "y^2"]);
@@ -147,6 +223,10 @@ fn unit_and_zero_variable_quotients_have_their_edge_dimensions() {
         .expect("the unit quotient is finite");
     assert_eq!(unit.vector_space_dimension(), 0);
     assert!(unit.standard_monomials().is_empty());
+    assert_eq!(
+        unit.pow(&ring.one(), 0, Budget::new()).unwrap(),
+        ring.zero()
+    );
 
     let constants = PolynomialRing::prime_field(101, std::iter::empty::<&str>())
         .expect("the constant ring builds");
@@ -211,6 +291,11 @@ fn quotient_budget_counts_spare_polynomial_capacity() {
     assert!(spare.estimated_heap_bytes() > compact.estimated_heap_bytes());
 
     let compact_limit = first_reduce_memory_limit(&quotient, &compact);
+    // Exponent zero only needs the residue of one. Reducing the base would exceed this cap.
+    assert_eq!(
+        quotient.pow(&tail, 0, Budget::new().memory_limit(compact_limit)),
+        Ok(compact)
+    );
     assert_eq!(
         quotient.reduce(&spare, Budget::new().memory_limit(compact_limit)),
         Err(QuotientError::MemoryLimitExceeded)

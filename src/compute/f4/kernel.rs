@@ -10,13 +10,15 @@
 //! The kernel reads column indices and coefficients. It never touches a
 //! monomial table.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod binary;
 
-use super::field::FieldOps;
-use super::matrix::{BasisCoeffs, Batch, NO_ROW, PartialRow, Workspace, fill, reserve};
+use super::field::Small31;
+use super::matrix::{
+    BasisCoeffs, Batch, NO_ROW, PartialRow, RowRef, Workspace, fill, reserve_exact,
+};
 use super::monomial::MonomialId;
-use super::trace::{NoTrace, RowId, Trace};
-use super::{Deadline, F4Error};
+use super::trace::{RowId, Trace};
+use super::{Deadline, F4Error, reserve};
 
 /// What one call to [`reduce`] produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,25 +40,24 @@ struct Scratch<'a> {
     pivot_at: &'a mut [u32],
     cols: &'a mut Vec<u32>,
     vals: &'a mut Vec<u32>,
-    shoup: &'a mut Vec<u64>,
 }
 
-pub(crate) struct ReductionContext<'a, F, B, T> {
+pub(crate) struct ReductionContext<'a, B, T> {
     basis: &'a B,
-    field: &'a F,
+    field: &'a Small31,
     trace: &'a mut T,
     clock: &'a mut Deadline,
-    memory: Option<usize>,
+    workspace_limit: Option<usize>,
     threads: Option<usize>,
 }
 
-impl<'a, F, B, T> ReductionContext<'a, F, B, T> {
+impl<'a, B, T> ReductionContext<'a, B, T> {
     pub(crate) fn new(
         basis: &'a B,
-        field: &'a F,
+        field: &'a Small31,
         trace: &'a mut T,
         clock: &'a mut Deadline,
-        memory: Option<usize>,
+        workspace_limit: Option<usize>,
         threads: Option<usize>,
     ) -> Self {
         Self {
@@ -64,15 +65,10 @@ impl<'a, F, B, T> ReductionContext<'a, F, B, T> {
             field,
             trace,
             clock,
-            memory,
+            workspace_limit,
             threads,
         }
     }
-}
-
-enum LoadedRow {
-    Zero,
-    Start(usize),
 }
 
 /// Reduce the `[C | D]` rows of `batch` and install the new pivots.
@@ -85,111 +81,141 @@ enum LoadedRow {
 ///
 /// `threads` is the count the caller asked for, or `None` for the rayon
 /// global pool. A count of 1 keeps every row on the calling thread.
-///
-/// Both field kernels carry `Coeff = u32`. The kernel needs a coefficient
-/// multiply for the monic normalization, which it does as one
-/// [`FieldOps::reduce_acc`] of the `u64` product, so it names the concrete
-/// coefficient type.
-pub(crate) fn reduce<F, B, T>(
+pub(crate) fn reduce<B, T>(
     batch: &mut Batch,
     ws: &mut Workspace,
-    context: &mut ReductionContext<'_, F, B, T>,
+    context: &mut ReductionContext<'_, B, T>,
 ) -> Result<Reduction, F4Error>
 where
-    F: FieldOps<Coeff = u32> + Sync,
     B: BasisCoeffs + Sync,
     T: Trace,
 {
     let ncols = batch.ncols();
     prepare(batch, ws, ncols)?;
     batch.debug_check_coeffs(context.basis);
-    let npiv = batch.npiv() as usize;
-    // The parallel phase writes here, and taking the vector out of the
-    // workspace keeps its allocations and frees the borrow the scratch
-    // holds.
-    let mut partials = core::mem::take(&mut ws.partials);
-    let frozen = phase_one::<F, B, T>(batch, ws, &mut partials, context)?;
-    let mut sc = scratch(ws, ncols);
+    let spare = context
+        .workspace_limit
+        .map(|limit| limit.saturating_sub(ws.bytes()));
+    if let Some(plan) = tile_plan::<T>(batch, context.field, context.threads, spare) {
+        if matches!(plan, TilePlan::Shared(1)) {
+            let (mut sc, _) = scratch(ws, ncols);
+            return reduce_tiles(batch, &mut sc, context);
+        }
+        project(batch, ws, plan, context)?;
+        if context.field.is_binary()
+            && let Some(out) =
+                binary::try_reduce(batch, ws, context.workspace_limit, context.clock)?
+        {
+            return Ok(out);
+        }
+        let (mut sc, rows) = scratch(ws, ncols);
+        return reduce_lower_rows(batch, &mut sc, Some(&rows[..batch.lower().len()]), context);
+    }
+    let (mut sc, _) = scratch(ws, ncols);
+    reduce_lower_rows(batch, &mut sc, None, context)
+}
 
-    let mut out = reduce_lower_rows(batch, &mut sc, &partials, frozen, context)?;
-    finish_reduction(batch, &mut sc, npiv, &mut out, context)?;
-    ws.partials = partials;
+// Later tiles see all earlier pivots. The second walk only needs the
+// pivots installed by earlier rows of the same tile.
+fn reduce_tiles<B: BasisCoeffs, T: Trace>(
+    batch: &mut Batch,
+    sc: &mut Scratch<'_>,
+    context: &mut ReductionContext<'_, B, T>,
+) -> Result<Reduction, F4Error> {
+    let mut acc = Vec::new();
+    reserve_exact(&mut acc, batch.ncols())?;
+    acc.resize(batch.ncols(), [0; TILE_ROWS]);
+    let mut rows: [PartialRow; TILE_ROWS] = Default::default();
+    // Only free columns can survive projection. Reserving this bound
+    // keeps vector growth within the allowance checked by tile_plan.
+    for row in &mut rows {
+        row.reserve_columns(batch.nfree() as usize)?;
+    }
+    let mut out = Reduction::default();
+    let count = batch.lower().len();
+    'tiles: for start in (0..count).step_by(TILE_ROWS) {
+        let end = (start + TILE_ROWS).min(count);
+        let outputs = &mut rows[..end - start];
+        Tile {
+            acc: &mut acc,
+            outputs,
+            clock: context.clock,
+        }
+        .project(
+            batch,
+            context.basis,
+            context.field,
+            &batch.lower()[start..end],
+            sc.pivot_at,
+        )?;
+        for (r, row) in (start..end).zip(outputs) {
+            if reduce_lower_row(batch, sc, r, Some(row), &mut out, context)? {
+                break 'tiles;
+            }
+        }
+    }
+    finish_reduction(batch, sc, batch.npiv() as usize, &mut out, context)?;
     Ok(out)
 }
 
-fn reduce_lower_rows<F, B, T>(
+fn reduce_lower_rows<B, T>(
     batch: &mut Batch,
     sc: &mut Scratch<'_>,
-    partials: &[PartialRow],
-    frozen: bool,
-    context: &mut ReductionContext<'_, F, B, T>,
+    partials: Option<&[PartialRow]>,
+    context: &mut ReductionContext<'_, B, T>,
 ) -> Result<Reduction, F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
+    let npiv = batch.npiv() as usize;
     let mut out = Reduction::default();
     for r in 0..batch.lower().len() {
         context.clock.tick()?;
-        let row = batch.lower()[r];
-        if reduce_lower_row(
-            batch,
-            sc,
-            LowerRow {
-                partial: partials.get(r),
-                frozen,
-                index: r,
-                row,
-            },
-            &mut out,
-            context,
-        )? {
+        let partial = partials.map(|rows| &rows[r]);
+        if reduce_lower_row(batch, sc, r, partial, &mut out, context)? {
             break;
         }
     }
+    finish_reduction(batch, sc, npiv, &mut out, context)?;
     Ok(out)
 }
 
-struct LowerRow<'a> {
-    partial: Option<&'a PartialRow>,
-    frozen: bool,
-    index: usize,
-    row: super::matrix::RowRef,
-}
-
-fn reduce_lower_row<F, B, T>(
+fn reduce_lower_row<B, T>(
     batch: &mut Batch,
     sc: &mut Scratch<'_>,
-    row: LowerRow<'_>,
+    index: usize,
+    partial: Option<&PartialRow>,
     out: &mut Reduction,
-    context: &mut ReductionContext<'_, F, B, T>,
+    context: &mut ReductionContext<'_, B, T>,
 ) -> Result<bool, F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
-    let place = RowId::Lower(row.index as u32);
-    let LoadedRow::Start(first) =
-        load_row(batch, context.basis, sc, row.partial, row.frozen, row.row)
-    else {
-        out.zero_rows += 1;
-        context.trace.start(place);
-        context.trace.end(None);
-        return Ok(false);
+    context.trace.start(RowId::Lower(index as u32));
+    let (cols, vals) = if let Some(reduced) = partial {
+        (reduced.cols.as_slice(), reduced.vals.as_slice())
+    } else {
+        let row = batch.lower()[index];
+        (
+            batch.row_columns(&row),
+            batch.row_coeffs(&row, context.basis),
+        )
     };
-    context.trace.start(place);
-    eliminate(
-        batch,
-        context.basis,
-        context.field,
-        context.trace,
-        sc,
-        first,
-        context.clock,
-    )?;
-    if sc.cols.is_empty() {
+    if let Some(&first) = cols.first() {
+        scatter(sc.acc, cols, vals);
+        eliminate(
+            batch,
+            context.basis,
+            context.field,
+            context.trace,
+            sc,
+            first as usize,
+            context.clock,
+        )?;
+    }
+    if cols.is_empty() || sc.cols.is_empty() {
         out.zero_rows += 1;
         context.trace.end(None);
         return Ok(false);
@@ -202,37 +228,14 @@ where
     Ok(unit)
 }
 
-fn load_row<B: BasisCoeffs>(
-    batch: &Batch,
-    basis: &B,
-    sc: &mut Scratch<'_>,
-    partial: Option<&PartialRow>,
-    frozen: bool,
-    row: super::matrix::RowRef,
-) -> LoadedRow {
-    if frozen {
-        let partial = partial.expect("the parallel phase wrote every lower row");
-        if partial.cols.is_empty() {
-            return LoadedRow::Zero;
-        }
-        scatter(sc.acc, &partial.cols, &partial.vals);
-        return LoadedRow::Start(partial.cols[0] as usize);
-    }
-    let cols = batch.row_columns(&row);
-    let (vals, _) = batch.row_coeffs(&row, basis);
-    scatter(sc.acc, cols, vals);
-    LoadedRow::Start(row.lead() as usize)
-}
-
-fn finish_reduction<F, B, T>(
+fn finish_reduction<B, T>(
     batch: &mut Batch,
     sc: &mut Scratch<'_>,
     npiv: usize,
     out: &mut Reduction,
-    context: &mut ReductionContext<'_, F, B, T>,
+    context: &mut ReductionContext<'_, B, T>,
 ) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
@@ -273,6 +276,21 @@ fn sort_new_pivots<T: Trace>(batch: &mut Batch, trace: &mut T, npiv: usize) {
     trace.pivots_sorted(npiv as u32, &order);
 }
 
+impl PartialRow {
+    fn reserve_columns(&mut self, count: usize) -> Result<(), F4Error> {
+        reserve_exact(&mut self.cols, count)?;
+        reserve_exact(&mut self.vals, count)
+    }
+
+    fn push(&mut self, col: u32, val: u32) -> Result<(), F4Error> {
+        reserve(&mut self.cols, 1)?;
+        reserve(&mut self.vals, 1)?;
+        self.cols.push(col);
+        self.vals.push(val);
+        Ok(())
+    }
+}
+
 /// The columns one walk covers between two reads of the clock.
 ///
 /// Reading the clock costs more than one column, so the walk reads it once
@@ -290,127 +308,277 @@ const WALK_STRIDE: usize = 1024;
 /// cyclic-7, whose batches sit on both sides of it.
 const PARALLEL_WORK_THRESHOLD: u64 = 2_500;
 
-/// Reduce every row against the frozen pivots, on several threads.
+/// A tile shares the pivot traversal across several lower rows.
+const TILE_ROWS: usize = 4;
+const BINARY_ROWS: usize = u64::BITS as usize;
+
+enum TilePlan {
+    Word(usize),
+    Shared(usize),
+}
+
+fn tile_plan<T: Trace>(
+    batch: &Batch,
+    field: &Small31,
+    threads: Option<usize>,
+    memory: Option<usize>,
+) -> Option<TilePlan> {
+    if T::RECORDS {
+        return None;
+    }
+    let work = batch
+        .lower()
+        .iter()
+        .map(|row| row.len() as u64)
+        .sum::<u64>();
+    if work < PARALLEL_WORK_THRESHOLD {
+        return None;
+    }
+    let workers = if threads == Some(1) {
+        1
+    } else {
+        rayon::current_num_threads()
+    };
+    let room = memory.is_none_or(|bytes| tile_estimate(batch, workers, field) <= bytes);
+    if field.is_binary() {
+        let tiles = batch.lower().len().div_ceil(BINARY_ROWS);
+        return (workers > 1 || room).then_some(TilePlan::Word(workers.min(tiles)));
+    }
+    let tiled = room && batch.lower().len() / TILE_ROWS >= workers;
+    if workers == 1 && !worth_single_tile(batch, tiled) {
+        return None;
+    }
+    Some(if tiled {
+        TilePlan::Shared(workers)
+    } else {
+        TilePlan::Word(workers)
+    })
+}
+
+// Choose a wider tile only if even dense output rows leave room for the workers.
+fn tile_estimate(batch: &Batch, workers: usize, field: &Small31) -> usize {
+    let rows = if workers == 1 && !field.is_binary() {
+        TILE_ROWS
+    } else {
+        batch.lower().len()
+    };
+    let row = (batch.nfree() as usize)
+        .saturating_mul(2 * size_of::<u32>())
+        .saturating_add(size_of::<PartialRow>());
+    let scratch = batch.ncols().saturating_mul(size_of::<[u64; TILE_ROWS]>());
+    row.saturating_mul(rows)
+        .saturating_add(workers.saturating_mul(scratch))
+}
+
+// A second walk costs more than sharing short pivot tails.
+fn worth_single_tile(batch: &Batch, tiled: bool) -> bool {
+    tiled
+        && batch.upper().iter().map(|row| row.len()).sum::<usize>()
+            >= batch.upper().len().saturating_mul(16)
+}
+
+/// Reduce lower rows against the frozen pivots before installing new ones.
+/// The scalar path records every step or handles a small batch directly.
 ///
-/// Returns whether the phase ran. It runs for a trace that records
-/// nothing, a `threads` count other than 1, and a batch above
-/// [`PARALLEL_WORK_THRESHOLD`]. Each row is a pure function of the row and
-/// the frozen pivot set, and every worker owns one accumulator, so the
-/// result does not depend on the thread count.
-///
-/// The frozen pivots are the `[A | B]` reducer rows. A pivot the kernel
-/// installs later leads in a column no reducer row leads in, and it holds
-/// no entry in a reducer row's column, so applying it after this phase
-/// gives what the one-pass walk gives.
-fn phase_one<F, B, T>(
+/// A new pivot has no entry in a frozen pivot column. Applying it after
+/// this phase therefore gives the same row as a single ordered walk.
+fn project<B, T>(
     batch: &Batch,
     ws: &mut Workspace,
-    partials: &mut Vec<PartialRow>,
-    context: &mut ReductionContext<'_, F, B, T>,
-) -> Result<bool, F4Error>
+    plan: TilePlan,
+    context: &mut ReductionContext<'_, B, T>,
+) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32> + Sync,
     B: BasisCoeffs + Sync,
     T: Trace,
 {
-    if !parallel_enabled::<T>(batch, context.threads) {
-        return Ok(false);
+    match plan {
+        TilePlan::Shared(workers) => project_rows::<TILE_ROWS, _, _>(batch, ws, workers, context),
+        TilePlan::Word(workers) => project_rows::<1, _, _>(batch, ws, workers, context),
     }
+}
+
+fn project_rows<const N: usize, B, T>(
+    batch: &Batch,
+    ws: &mut Workspace,
+    workers: usize,
+    context: &mut ReductionContext<'_, B, T>,
+) -> Result<(), F4Error>
+where
+    B: BasisCoeffs + Sync,
+    T: Trace,
+{
     context.clock.check()?;
     let ncols = batch.ncols();
-    let worker_acc_bytes = rayon::current_num_threads()
-        .saturating_mul(ncols)
-        .saturating_mul(size_of::<u64>());
-    check_worker_memory(worker_acc_bytes, context.memory)?;
     let rows = batch.lower().len();
-    prepare_partials(partials, rows)?;
-    let forked = context.clock.fork();
-    ws.worker_acc_bytes = worker_acc_bytes;
-    let pivot_at: &[u32] = &ws.pivot_at[..ncols];
-    let stopped = run_parallel_rows(
+    let worker_acc_bytes = workers
+        .saturating_mul(ncols)
+        .saturating_mul(size_of::<[u64; N]>());
+    prepare_partials(&mut ws.partials, rows)?;
+    let check = |ws: &Workspace| {
+        super::check_memory(context.workspace_limit, || {
+            ws.bytes().saturating_add(worker_acc_bytes)
+        })
+    };
+    check(ws)?;
+    let pivot_at = &ws.pivot_at[..ncols];
+    let outputs = &mut ws.partials[..rows];
+    run_tiles::<N, _>(
         batch,
         context.basis,
         context.field,
-        partials,
-        ncols,
+        outputs,
+        workers,
         pivot_at,
-        &forked,
-    );
-    if stopped {
-        context.clock.check()?;
-        return Err(F4Error::Timeout);
-    }
+        context.clock,
+    )?;
     context.clock.check()?;
-    Ok(true)
+    check(ws)
 }
 
-fn run_parallel_rows<F, B>(
+fn run_tiles<const N: usize, B>(
     batch: &Batch,
     basis: &B,
-    field: &F,
+    field: &Small31,
     partials: &mut [PartialRow],
-    ncols: usize,
+    workers: usize,
     pivot_at: &[u32],
     template: &Deadline,
-) -> bool
+) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32> + Sync,
     B: BasisCoeffs + Sync,
 {
     use rayon::prelude::*;
-
-    let stopped = AtomicBool::new(false);
-    let rows = batch.lower().len();
-    batch
-        .lower()
-        .par_iter()
-        .zip(partials[..rows].par_iter_mut())
-        .for_each_init(
-            || (vec![0u64; ncols], template.fork()),
-            |(acc, clock), (row, out)| {
-                if stopped.load(Ordering::Relaxed) {
-                    return;
-                }
-                if clock.tick().is_err() {
-                    stopped.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let cols = batch.row_columns(row);
-                let (vals, _) = batch.row_coeffs(row, basis);
-                scatter(acc, cols, vals);
-                let walked = walk(
-                    batch,
-                    basis,
-                    field,
-                    row.lead() as usize,
-                    &mut WalkState {
-                        trace: &mut NoTrace,
-                        acc,
-                        pivot_at,
-                        cols_out: &mut out.cols,
-                        vals_out: &mut out.vals,
-                        clock,
-                    },
-                );
-                if walked.is_err() {
-                    stopped.store(true, Ordering::Relaxed);
-                }
-            },
-        );
-    stopped.load(Ordering::Relaxed)
-}
-
-fn parallel_enabled<T: Trace>(batch: &Batch, threads: Option<usize>) -> bool {
-    if T::RECORDS || threads == Some(1) {
-        return false;
+    let binary = N == 1 && field.is_binary();
+    let width = if binary { BINARY_ROWS } else { N };
+    let init = || (Vec::new(), template.fork());
+    let process = |(acc, clock): &mut (Vec<[u64; N]>, Deadline),
+                   (rows, outputs): (&[RowRef], &mut [PartialRow])| {
+        if acc.is_empty() {
+            reserve(acc, pivot_at.len())?;
+            acc.resize(pivot_at.len(), [0; N]);
+        }
+        Tile {
+            acc,
+            outputs,
+            clock,
+        }
+        .project(batch, basis, field, rows, pivot_at)
+    };
+    if workers == 1 {
+        let mut scratch = init();
+        for group in batch.lower().chunks(width).zip(partials.chunks_mut(width)) {
+            process(&mut scratch, group)?;
+        }
+        Ok(())
+    } else {
+        batch
+            .lower()
+            .par_chunks(width)
+            .zip(partials.par_chunks_mut(width))
+            .try_for_each_init(init, process)
     }
-    let work: u64 = batch.lower().iter().map(|row| u64::from(row.len())).sum();
-    work >= PARALLEL_WORK_THRESHOLD && rayon::current_num_threads() >= 2
 }
 
-fn check_worker_memory(bytes: usize, memory: Option<usize>) -> Result<(), F4Error> {
-    if memory.is_some_and(|limit| bytes > limit) {
-        return Err(F4Error::MemoryLimitExceeded);
+struct Tile<'a, const N: usize> {
+    acc: &'a mut [[u64; N]],
+    outputs: &'a mut [PartialRow],
+    clock: &'a mut Deadline,
+}
+
+impl<const N: usize> Tile<'_, N> {
+    fn project<B: BasisCoeffs>(
+        &mut self,
+        batch: &Batch,
+        basis: &B,
+        field: &Small31,
+        rows: &[RowRef],
+        pivot_at: &[u32],
+    ) -> Result<(), F4Error> {
+        if N == 1 && field.is_binary() {
+            return binary::project(
+                batch,
+                rows,
+                pivot_at,
+                self.acc.as_flattened_mut(),
+                self.outputs,
+                self.clock,
+            );
+        }
+        let first = self.scatter(batch, basis, rows)?;
+        walk_tile(batch, basis, field, first, pivot_at, self)
+    }
+
+    fn emit(&mut self, col: u32, vals: [u32; N]) -> Result<(), F4Error> {
+        for (out, val) in self.outputs.iter_mut().zip(vals) {
+            if val != 0 {
+                out.push(col, val)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scatter<B: BasisCoeffs>(
+        &mut self,
+        batch: &Batch,
+        basis: &B,
+        rows: &[RowRef],
+    ) -> Result<usize, F4Error> {
+        let mut first = self.acc.len();
+        for (lane, (row, output)) in rows.iter().zip(&mut *self.outputs).enumerate() {
+            self.clock.tick()?;
+            output.cols.clear();
+            output.vals.clear();
+            first = first.min(row.lead() as usize);
+            for (&col, &val) in batch
+                .row_columns(row)
+                .iter()
+                .zip(batch.row_coeffs(row, basis))
+            {
+                debug_assert_eq!(self.acc[col as usize][lane], 0, "a lane was left dirty");
+                self.acc[col as usize][lane] = u64::from(val);
+            }
+        }
+        Ok(first)
+    }
+}
+
+fn walk_tile<B, const N: usize>(
+    batch: &Batch,
+    basis: &B,
+    field: &Small31,
+    first: usize,
+    pivot_at: &[u32],
+    tile: &mut Tile<'_, N>,
+) -> Result<(), F4Error>
+where
+    B: BasisCoeffs,
+{
+    for (col, &index) in pivot_at.iter().enumerate().skip(first) {
+        if col.is_multiple_of(WALK_STRIDE) {
+            tile.clock.check()?;
+        }
+        let pending = tile.acc[col];
+        if pending == [0; N] {
+            continue;
+        }
+        tile.acc[col] = [0; N];
+        let vals = pending.map(|val| field.reduce_acc(val));
+        if vals == [0; N] {
+            continue;
+        }
+        if index == NO_ROW {
+            tile.emit(col as u32, vals)?;
+            continue;
+        }
+        let pivot = batch.pivot(index);
+        debug_assert_eq!(pivot.lead() as usize, col, "the pivot map is wrong");
+        field.axpy_rows(
+            tile.acc,
+            tail(batch.row_columns(&pivot)),
+            tail(batch.row_coeffs(&pivot, basis)),
+            vals.map(|val| field.sub(0, val)),
+        );
     }
     Ok(())
 }
@@ -437,23 +605,22 @@ fn prepare_partials(partials: &mut Vec<PartialRow>, rows: usize) -> Result<(), F
 /// because the pass runs in decreasing leading column order. An element
 /// never reduces itself: its own leading monomial divides no monomial of
 /// its own tail.
-pub(crate) fn interreduce<F, B, T>(
+pub(crate) fn interreduce<B, T>(
     batch: &mut Batch,
     basis: &B,
-    field: &F,
+    field: &Small31,
     trace: &mut T,
     ws: &mut Workspace,
     clock: &mut Deadline,
 ) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
     let ncols = batch.ncols();
     prepare(batch, ws, ncols)?;
     batch.debug_check_coeffs(basis);
-    let mut sc = scratch(ws, ncols);
+    let (mut sc, _) = scratch(ws, ncols);
     backward(batch, basis, field, trace, &mut sc, 0, clock)
 }
 
@@ -476,14 +643,16 @@ fn prepare(batch: &Batch, ws: &mut Workspace, ncols: usize) -> Result<(), F4Erro
 }
 
 /// Borrow the accumulator, the pivot map, and the output row.
-fn scratch(ws: &mut Workspace, ncols: usize) -> Scratch<'_> {
-    Scratch {
-        acc: &mut ws.acc[..ncols],
-        pivot_at: &mut ws.pivot_at[..],
-        cols: &mut ws.cols_out,
-        vals: &mut ws.vals_out,
-        shoup: &mut ws.shoup_out,
-    }
+fn scratch(ws: &mut Workspace, ncols: usize) -> (Scratch<'_>, &[PartialRow]) {
+    (
+        Scratch {
+            acc: &mut ws.acc[..ncols],
+            pivot_at: &mut ws.pivot_at[..],
+            cols: &mut ws.cols_out,
+            vals: &mut ws.vals_out,
+        },
+        &ws.partials,
+    )
 }
 
 /// Write one row into the accumulator.
@@ -498,17 +667,16 @@ fn scatter(acc: &mut [u64], cols: &[u32], vals: &[u32]) {
 /// Reduce the accumulator from column `first` on, and gather what is left.
 ///
 /// The result is in `sc.cols` and `sc.vals`, ascending by column.
-fn eliminate<F, B, T>(
+fn eliminate<B, T>(
     batch: &Batch,
     basis: &B,
-    field: &F,
+    field: &Small31,
     trace: &mut T,
     sc: &mut Scratch<'_>,
     first: usize,
     clock: &mut Deadline,
 ) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
@@ -547,23 +715,20 @@ struct WalkState<'a, T> {
     clock: &'a mut Deadline,
 }
 
-fn walk<F, B, T>(
+fn walk<B, T>(
     batch: &Batch,
     basis: &B,
-    field: &F,
+    field: &Small31,
     first: usize,
     state: &mut WalkState<'_, T>,
 ) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
     state.cols_out.clear();
     state.vals_out.clear();
     let ncols = state.acc.len();
-    let between_sweeps = field.applications_between_sweeps();
-    let mut applied = 0u64;
     for col in first..ncols {
         if col.is_multiple_of(WALK_STRIDE) {
             state.clock.check()?;
@@ -584,37 +749,26 @@ where
         }
         let pivot = batch.pivot(index);
         debug_assert_eq!(pivot.lead() as usize, col, "the pivot map is wrong");
-        // The lane count is enforced, not assumed: a lane takes at most
-        // `between_sweeps` additions before it can pass u64.
-        if applied == between_sweeps {
-            field.sweep(&mut state.acc[col + 1..]);
-            applied = 0;
-        }
         // The pivot's leading coefficient is 1 and lane `col` is already
         // zero, so applying the whole pivot row would write the leading
         // coefficient back. Only the tail is applied.
         let factor = field.sub(0, val);
         let cols = tail(batch.row_columns(&pivot));
-        let (vals, shoup) = batch.row_coeffs(&pivot, basis);
-        field.axpy(state.acc, cols, tail(vals), tail(shoup), factor);
-        applied += 1;
+        let vals = batch.row_coeffs(&pivot, basis);
+        field.axpy(state.acc, cols, tail(vals), factor);
         state.trace.step(index, factor);
     }
     Ok(())
 }
 
 /// Normalize the gathered row, append it, and install it as a pivot.
-fn install<F, T>(
+fn install<T: Trace>(
     batch: &mut Batch,
-    field: &F,
+    field: &Small31,
     trace: &mut T,
     sc: &mut Scratch<'_>,
     raw: u32,
-) -> Result<u32, F4Error>
-where
-    F: FieldOps<Coeff = u32>,
-    T: Trace,
-{
+) -> Result<u32, F4Error> {
     let lead = sc.vals[0];
     if lead != 1 {
         let scale = field.inv(lead);
@@ -624,11 +778,7 @@ where
         trace.scale(scale);
     }
     debug_assert_eq!(sc.vals[0], 1, "a new pivot is monic");
-    // The precomputation belongs to the coefficients it was built from, so
-    // it is built after the normalization and before the row reduces
-    // anything.
-    field.precompute(sc.vals, sc.shoup);
-    let row = batch.push_owned(sc.cols, sc.vals, sc.shoup, raw)?;
+    let row = batch.push_owned(sc.cols, sc.vals, raw)?;
     let index = batch.push_pivot(row)?;
     sc.pivot_at[row.lead() as usize] = index;
     trace.end(Some(index));
@@ -640,17 +790,16 @@ where
 /// The pivots from `from` on are sorted by leading column. The pass takes
 /// them in decreasing leading column order, so a row meets only rows that
 /// are already reduced.
-fn backward<F, B, T>(
+fn backward<B, T>(
     batch: &mut Batch,
     basis: &B,
-    field: &F,
+    field: &Small31,
     trace: &mut T,
     sc: &mut Scratch<'_>,
     from: u32,
     clock: &mut Deadline,
 ) -> Result<(), F4Error>
 where
-    F: FieldOps<Coeff = u32>,
     B: BasisCoeffs,
     T: Trace,
 {
@@ -668,7 +817,7 @@ where
         }
         let first = {
             let cols = batch.row_columns(&row);
-            let (vals, _) = batch.row_coeffs(&row, basis);
+            let vals = batch.row_coeffs(&row, basis);
             debug_assert_eq!(vals[0], 1, "a pivot is monic");
             scatter(sc.acc, tail(cols), tail(vals));
             cols[1] as usize
@@ -677,7 +826,7 @@ where
         eliminate(batch, basis, field, trace, sc, first, clock)?;
         let unchanged = {
             let cols = batch.row_columns(&row);
-            let (vals, _) = batch.row_coeffs(&row, basis);
+            let vals = batch.row_coeffs(&row, basis);
             sc.cols[..] == cols[1..] && sc.vals[..] == vals[1..]
         };
         if unchanged {
@@ -686,8 +835,7 @@ where
         }
         sc.cols.insert(0, row.lead());
         sc.vals.insert(0, 1);
-        field.precompute(sc.vals, sc.shoup);
-        let new = batch.push_owned(sc.cols, sc.vals, sc.shoup, row.raw())?;
+        let new = batch.push_owned(sc.cols, sc.vals, row.raw())?;
         batch.set_pivot(index, new);
         trace.end(Some(index));
     }
@@ -818,15 +966,11 @@ mod tests {
     }
 
     /// Reduce a case and report the new pivots and the counters.
-    fn run<F: FieldOps<Coeff = u32> + Sync>(
-        case: &Case,
-        field: &F,
-        ws: &mut Workspace,
-    ) -> (Vec<Row>, Reduction) {
-        let mut held = fixture(case, field);
-        let (mut sym, sources) = held.split();
+    fn run(case: &Case, field: &Small31, ws: &mut Workspace) -> (Vec<Row>, Reduction) {
+        let mut held = fixture(case);
+        let (sym, sources) = held.split();
         let mut batch = Batch::default();
-        build(&mut sym, sources, &mut batch, ws, &mut Deadline::none()).unwrap();
+        build(sym, sources, &mut batch, ws, &mut Deadline::none()).unwrap();
         let mut clock = Deadline::none();
         let mut trace = NoTrace;
         let mut context =
@@ -837,7 +981,7 @@ mod tests {
             .iter()
             .map(|row| Row {
                 cols: batch.row_columns(row).to_vec(),
-                vals: batch.row_coeffs(row, sources).0.to_vec(),
+                vals: batch.row_coeffs(row, sources).to_vec(),
             })
             .collect();
         (pivots, out)
@@ -962,7 +1106,7 @@ mod tests {
         }
     }
 
-    fn check<F: FieldOps<Coeff = u32> + Sync>(case: &Case, field: &F) {
+    fn check(case: &Case, field: &Small31) {
         let (want, want_out) = reference(case);
         let (got, got_out) = run(case, field, &mut Workspace::default());
         assert_eq!(got_out, want_out, "counters differ");
@@ -983,6 +1127,36 @@ mod tests {
             let nlower = 1 + rng.below(8) as usize;
             let case = random_case(&mut rng, SMALL_P, ncols, npiv, nlower);
             check(&case, &field);
+        }
+    }
+
+    #[test]
+    fn successive_tiles_match_dense_elimination_with_a_short_last_tile() {
+        let mut rng = Rng(0x3617);
+        for p in [3, BENCH_P, (1 << 31) - 1] {
+            let case = random_case(&mut rng, p, 127, 61, 155);
+            assert!(
+                case.upper.iter().map(|r| r.cols.len()).sum::<usize>() >= case.upper.len() * 16
+            );
+            assert!(
+                case.lower.iter().map(|r| r.cols.len() as u64).sum::<u64>()
+                    >= PARALLEL_WORK_THRESHOLD
+            );
+            check(&case, &Small31::new(p));
+        }
+    }
+
+    #[test]
+    fn packed_binary_pivots_match_the_dense_reference() {
+        let mut rng = Rng(0x6632);
+        let field = Small31::new(2);
+        for (ncols, upper, lower) in [(127, 55, 193), (128, 44, 192), (128, 63, 257)] {
+            for _ in 0..4 {
+                let case = random_case(&mut rng, 2, ncols, upper, lower);
+                let work: u64 = case.lower.iter().map(|r| r.cols.len() as u64).sum();
+                assert!(work >= PARALLEL_WORK_THRESHOLD);
+                check(&case, &field);
+            }
         }
     }
 
@@ -1150,18 +1324,11 @@ mod tests {
         let field = Small31::new(SMALL_P);
         let mut rng = Rng(0x77);
         let case = random_case(&mut rng, SMALL_P, 16, 5, 4);
-        let mut held = fixture(&case, &field);
-        let (mut sym, sources) = held.split();
+        let mut held = fixture(&case);
+        let (sym, sources) = held.split();
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
         let mut counts = Counts::default();
         let mut clock = Deadline::none();
         let mut context =
@@ -1200,18 +1367,11 @@ mod tests {
             ],
             lower: Vec::new(),
         };
-        let mut held = fixture(&case, &field);
-        let (mut sym, sources) = held.split();
+        let mut held = fixture(&case);
+        let (sym, sources) = held.split();
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
         interreduce(
             &mut batch,
             sources,
@@ -1227,7 +1387,7 @@ mod tests {
             .iter()
             .map(|row| Row {
                 cols: batch.row_columns(row).to_vec(),
-                vals: batch.row_coeffs(row, sources).0.to_vec(),
+                vals: batch.row_coeffs(row, sources).to_vec(),
             })
             .collect();
         assert_eq!(rows[0].cols, [0, 2]);
@@ -1260,7 +1420,7 @@ mod tests {
             }],
             lower: Vec::new(),
         };
-        let mut held = fixture(&case, &field);
+        let mut held = fixture(&case);
         let (_, sources) = held.split();
         let ncols = 2 * WALK_STRIDE;
         let mut acc = vec![0u64; ncols];
@@ -1281,11 +1441,66 @@ mod tests {
         assert_eq!(walk_with(&mut passed_deadline()), Err(F4Error::Timeout));
     }
 
+    #[test]
+    fn worker_memory_counts_live_buffers_only_during_projection() {
+        let case = random_case(&mut Rng(0x9746), SMALL_P, 67, 38, 129);
+        let mut held = fixture(&case);
+        let (sym, sources) = held.split();
+        let mut batch = Batch::default();
+        let mut ws = Workspace::default();
+        let field = Small31::new(SMALL_P);
+        let clock = &mut Deadline::none();
+        build(sym, sources, &mut batch, &mut ws, clock).unwrap();
+        prepare(&batch, &mut ws, batch.ncols()).unwrap();
+        let mut trace = NoTrace;
+        let mut context = ReductionContext::new(sources, &field, &mut trace, clock, None, Some(1));
+        project(&batch, &mut ws, TilePlan::Word(1), &mut context).unwrap();
+        let retained = ws.bytes();
+        let peak = retained + batch.ncols() * size_of::<u64>();
+        context.workspace_limit = Some(peak - 1);
+        assert_eq!(
+            project(&batch, &mut ws, TilePlan::Word(1), &mut context),
+            Err(F4Error::MemoryLimitExceeded)
+        );
+        context.workspace_limit = Some(peak);
+        project(&batch, &mut ws, TilePlan::Word(1), &mut context).unwrap();
+        assert_eq!(ws.bytes(), retained);
+    }
+
+    #[test]
+    fn tiled_rows_match_scalar_partial_reduction() {
+        let mut rng = Rng(0x789);
+        for p in [2, 3, 65521, 65537, SMALL_P, (1 << 31) - 1] {
+            let case = random_case(&mut rng, p, 67, 38, 2 * BINARY_ROWS + 3);
+            let mut held = fixture(&case);
+            let (sym, sources) = held.split();
+            let mut batch = Batch::default();
+            let mut ws = Workspace::default();
+            let field = Small31::new(p);
+            let clock = &mut Deadline::none();
+            build(sym, sources, &mut batch, &mut ws, clock).unwrap();
+            let ncols = batch.ncols();
+            prepare(&batch, &mut ws, ncols).unwrap();
+            let pivot_at = &ws.pivot_at[..ncols];
+            let mut scalar = Vec::new();
+            let mut tiled = Vec::new();
+            prepare_partials(&mut scalar, batch.lower().len()).unwrap();
+            prepare_partials(&mut tiled, batch.lower().len()).unwrap();
+            run_tiles::<1, _>(&batch, sources, &field, &mut scalar, 1, pivot_at, clock).unwrap();
+            run_tiles::<TILE_ROWS, _>(&batch, sources, &field, &mut tiled, 1, pivot_at, clock)
+                .unwrap();
+            for (scalar, tiled) in scalar.iter().zip(&tiled) {
+                assert_eq!(tiled.cols, scalar.cols);
+                assert_eq!(tiled.vals, scalar.vals);
+            }
+        }
+    }
+
     /// Every row leads in batch column 1 and the batch has fewer than
     /// [`WALK_STRIDE`] columns, so no walk reads the clock. Only the
-    /// per-row tick of the parallel phase can stop it inside the batch.
+    /// per-row tick of the tile can stop it inside the batch.
     #[test]
-    fn a_passed_deadline_stops_the_parallel_phase_inside_one_batch() {
+    fn a_passed_deadline_stops_the_tile_walk_inside_one_batch() {
         let field = Small31::new(SMALL_P);
         let lower = Row {
             cols: vec![1, 4],
@@ -1307,41 +1522,27 @@ mod tests {
             ],
             lower: vec![lower; 4 * TICK as usize],
         };
-        let mut held = fixture(&case, &field);
-        let (mut sym, sources) = held.split();
+        let mut held = fixture(&case);
+        let (sym, sources) = held.split();
         let mut batch = Batch::default();
         let mut ws = Workspace::default();
-        build(
-            &mut sym,
-            sources,
-            &mut batch,
-            &mut ws,
-            &mut Deadline::none(),
-        )
-        .unwrap();
+        build(sym, sources, &mut batch, &mut ws, &mut Deadline::none()).unwrap();
         let ncols = batch.ncols();
         prepare(&batch, &mut ws, ncols).unwrap();
         let mut partials = Vec::new();
         prepare_partials(&mut partials, batch.lower().len()).unwrap();
-        // One worker keeps rayon from splitting the rows below one tick.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
-        let mut stops = |template: &Deadline| {
-            pool.install(|| {
-                run_parallel_rows(
-                    &batch,
-                    sources,
-                    &field,
-                    &mut partials,
-                    ncols,
-                    &ws.pivot_at[..ncols],
-                    template,
-                )
-            })
+        let mut run = |template: &Deadline| {
+            run_tiles::<TILE_ROWS, _>(
+                &batch,
+                sources,
+                &field,
+                &mut partials,
+                1,
+                &ws.pivot_at[..ncols],
+                template,
+            )
         };
-        assert!(!stops(&Deadline::none()));
-        assert!(stops(&passed_deadline()));
+        assert_eq!(run(&Deadline::none()), Ok(()));
+        assert_eq!(run(&passed_deadline()), Err(F4Error::Timeout));
     }
 }

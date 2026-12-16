@@ -3,6 +3,131 @@
 This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [semantic versioning](https://semver.org/).
 
+## 0.6.0 (2026-12-16)
+
+This is the first public release since 0.4.0. It includes the rational
+certificates and API changes listed under 0.5.0. That version was a
+development build. Its commit `d4cb30e` is the baseline for the
+[CLI comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-cli/REPORT.md).
+
+### Added
+
+- `ResultEnvelope::points`, `sylv points`, and Python `ResultEnvelope.points`
+  compare the input and basis on every assignment in a bounded prime-field
+  grid. They return the solutions in lexicographic order or report a mismatch.
+- `FiniteQuotient::parametrize` gives the minimal polynomial of a parameter
+  and expresses every variable in it when its powers span the quotient.
+  The CLI exposes `quotient --parametrize` and Python exposes
+  `FiniteQuotient.parametrize` over both coefficient domains.
+- Python `ResultEnvelope.verify_prime` and `verify_rational` accept
+  `memory_limit` for verification and record matching.
+- Rust `PolynomialRing::import_verified` converts an accepted certificate's
+  ordered input and basis into an `Ideal` and a `GroebnerBasis`. It checks
+  the ring and reuses the verifier's result.
+- The CLI's `--verify-certificate` option verifies a saved record's
+  attachment and uses the accepted basis for `normal-form`, `member`,
+  `quotient`, `dim`, and `hilbert`.
+- `ResultEnvelope::lean_receipt`, `LeanClaim`, `LeanOptions`, and `LeanError`
+  export a saved record as Lean source. The `points` claim classifies every
+  solution in a bounded prime-field grid. The `ideal` claim proves ideal
+  equality from exact cofactor identities. A reduction claim proves that
+  an expression agrees with its remainder on solutions.
+  The exporter does not run Lean or establish the Gröbner property.
+  Point receipts use Lean's `Init`. Ideal and reduction receipts require
+  Mathlib.
+- The CLI `sylv lean` and Python `ResultEnvelope.lean_receipt` expose the
+  same receipt generator. Repeated `--reduce` flags or a Python sequence
+  share one ideal proof. Namespace, claim, reduction, grid, timeout, and
+  memory options are available in both interfaces. `docs/lean-receipts.md`
+  documents the generated theorem names and the separate Lean check.
+- `EqualityCheck<D>` and `EqualityMetrics` cover both coefficient domains.
+  `Ideal::check_basis_equality` checks both inclusions, retains the input,
+  basis, and origin cofactors, and produces no independent certificate.
+  `ResultEnvelope::check_prime` and `check_rational` recheck saved records.
+  Certified basis values expose the ordered input matched by their bytes.
+- CLI JSON reports cover `normal-form`, `member`, `quotient`, `dim`, and
+  `hilbert`. Reports carry a schema, domain, variable order, exact values,
+  and an explicit `equality_checked` flag. `sylv verify --json` emits a
+  `sylv-verify-v1` report. `sylv verify CERT --against INPUT` compares the
+  verified input with another system.
+- `HilbertSeries::estimated_heap_bytes`, `FiniteQuotient::estimated_heap_bytes`, and
+  `ResultEnvelope::estimated_heap_bytes` expose retained storage estimates
+  for bounded callers.
+
+### Changed
+
+- In Python, `VerifiedGroebnerBasis.basis` and `VerifiedRationalBasis.basis`
+  return a `GroebnerBasis`. Indexing, slicing, and iteration still work. Use
+  `list(verified.basis)` for a mutable copy. Verification of a record uses
+  its variable names for both lists. Raw certificates still use `x1` to `xn`.
+- Rust renames `RationalEqualityCheck` to `EqualityCheck<D>` and
+  `RationalEqualityMetrics` to `EqualityMetrics`. Python renames
+  `RationalEqualityCheck` to `EqualityCheck`. Exhaustive Rust matches must
+  handle `EqualityCheckError::IdentityMismatch`. It reports an internal
+  error in the reconstructed cofactors.
+- `ResultEnvelope::from_rational` validates a `ContainsInput` claim by
+  checking every saved generator against the supplied basis. Provenance
+  remains untrusted after loading. Certified constructors reuse the input
+  matched during certification, while loaded records still verify their
+  certificate bytes.
+- `gb` and `certify` infer an output format from a recognized output-file
+  extension. `--json` is a separate report mode for query commands and
+  cannot be combined with `--out-format`. `normal-form`, `member`, `dim`,
+  `hilbert`, and `quotient` accept `--check-equality` in both domains.
+  `sylv verify CERT --quiet --output PATH` now writes the basis to `PATH`.
+- Result records reject positional record or domain objects and domain
+  fields that do not apply. Direct Serde deserialization now checks the
+  record header too.
+- `ComputeError::IndexLimit` reports an F4 row or certificate pool index that
+  exceeds its format. A certificate pool overflow used to return `TableFull`.
+  Python maps index limits, point grid limits, and certificate caps to
+  `LimitExceeded`.
+- In Python, malformed records, missing certificates, and record checks in
+  the wrong domain now raise `RecordError`. Catch `CertificateInvalid` for
+  a rejected certificate or a mismatch with the record.
+
+### Performance
+
+- The rational Buchberger check first tries fraction-free reduction.
+  Workers share a table of monomial reductions after the modular runs
+  finish. A chain criterion can skip pairs with equal lcms. Ordered
+  division still supplies the first failing pair.
+- JSON output polls the deadline by chunk and checks cancellation on each
+  write. Parsing a sum without a memory cap combines like terms in one pass.
+- Lean export shares intermediate powers across terms of a reduction.
+  Large powers in a sum or product can use short congruences in place of
+  expanded polynomial quotients.
+- F4 uses packed finite-field kernels, a binary-field reduction path, and
+  stable pivot ordering. Compatible batch layouts can be reused across
+  modular primes. The rational driver stores CRT rows contiguously and can
+  rebuild an accumulator after a bounded-memory retry.
+- Exact equality, certificate, verifier, Hilbert, quotient, and query paths
+  release temporary buffers earlier and charge nested retained data under
+  the caller's limits. Rational quotient spectra use integral reconstruction
+  when its bounds apply.
+
+### Fixed
+
+- The SymPy adapter accepts prime moduli given as SymPy or GMP integers.
+- The Python stub makes its type aliases private. The package never
+  exported `Coefficient`, `CoefficientInput`, `TermInput`, `Backend`, or
+  `Stop` at runtime.
+- The CLI reads and writes zero-variable rings in `ms`, `syl`, and `text`.
+  A zero remainder in `syl` has a zero coefficient and one zero exponent
+  per variable.
+- Quotient operators reduce the operand before shifting it by a standard
+  monomial. This avoids an exponent overflow for `x^65535 + x` modulo `x^2`.
+- CLI file outputs stage each file before its atomic rename and reject input,
+  result, and certificate path collisions. The CLI rejects read-only files,
+  symlinks, and other nonregular destinations. It flushes standard output
+  before replacing a certificate.
+  Query reports honor the same deadline and memory limits as their computations.
+- The CLI crate and Python wheel include both license texts. Wheels built
+  from the source distribution use the Python README.
+- Certificate and record matching poll the shared deadline and cancellation
+  state while comparing the ordered lists. Python workers retain immutable
+  byte inputs while the GIL is released.
+
 ## 0.5.0 (2026-11-26)
 
 Certified rational bases: the `sylv-gb-cert-v3` certificate, its isolated

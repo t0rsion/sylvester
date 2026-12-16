@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-const FORBIDDEN: [&str; 20] = [
+const FORBIDDEN: [&str; 22] = [
     "crate::ring",
     "crate::poly",
     "crate::compute",
@@ -31,9 +31,11 @@ const FORBIDDEN: [&str; 20] = [
     "crate::quotient",
     "crate::result",
     "crate::rational_check",
+    "crate::equality",
     "crate::rational_certify",
     "crate::prime_leg",
     "crate::compute::modular",
+    "crate::compute::f4::schedule",
     "use super::super",
     "serde",
     "num_bigint",
@@ -44,7 +46,7 @@ const FORBIDDEN: [&str; 20] = [
 
 /// The engine types the crate root re-exports. A v3 file reaches none of
 /// them, so a root path such as `crate::Polynomial` is forbidden.
-const ENGINE_ROOT_TYPES: [&str; 22] = [
+const ENGINE_ROOT_TYPES: [&str; 31] = [
     "crate::Polynomial",
     "crate::PolynomialRing",
     "crate::Ideal",
@@ -63,7 +65,16 @@ const ENGINE_ROOT_TYPES: [&str; 22] = [
     "crate::CertifiedRationalBasis",
     "crate::HilbertSeries",
     "crate::FiniteQuotient",
+    "crate::Parametrization",
     "crate::ResultEnvelope",
+    "crate::PrimePoints",
+    "crate::PointError",
+    "crate::EqualityCheck",
+    "crate::EqualityCheckError",
+    "crate::EqualityMetrics",
+    "crate::LeanClaim",
+    "crate::LeanOptions",
+    "crate::LeanError",
     "crate::DivisionResult",
     "crate::BasisError",
     "crate::NormalFormError",

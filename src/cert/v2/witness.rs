@@ -167,8 +167,8 @@ fn reduction_witness(
     ops: &PrimeOps,
     budget: &WriterBudget,
 ) -> Result<Witness, CertifyError> {
-    let spoly = basis[i].s_polynomial(&basis[j], ops);
-    let Some(steps) = divide(&spoly, basis, ops, budget)? else {
+    let spoly = basis[i].s_polynomial_checked(&basis[j], ops)?;
+    let Some(steps) = divide(&spoly, basis, budget)? else {
         return Err(EmitterFault::NotAGroebnerBasis { i, j }.into());
     };
     Ok(Witness::Reduce(steps))

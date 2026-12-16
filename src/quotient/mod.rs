@@ -1,27 +1,25 @@
 //! Finite quotient algebras of Gröbner bases.
 
 mod linear;
-mod spectra;
+pub(crate) mod spectra;
 mod staircase;
 
 pub use linear::MultiplicationMatrix;
 pub use spectra::UnivariatePolynomial;
 
-use linear::QuotientBudget;
+use linear::{QuotientBudget, scatter};
 
 use std::fmt;
 use std::mem::size_of;
 
 use crate::arithmetic::ArithmeticError;
-use crate::compute::{Budget, ComputeError, ComputeLimits, RunError, TICK};
+use crate::compute::{Budget, ComputeError, ComputeLimits, RunError};
 use crate::ideal::GroebnerBasis;
 use crate::normal_form::{self, DivisionStop};
-use crate::poly::{Monomial, Polynomial, Term, heap_exps_bytes};
+use crate::poly::{Monomial, Polynomial, Term};
 use crate::ring::{Domain, DomainOps};
 
 type CoordinateVector<D> = Vec<Option<<D as Domain>::Coeff>>;
-type MatrixColumns<D> = Vec<CoordinateVector<D>>;
-type MatrixColumn<D> = (CoordinateVector<D>, usize);
 
 /// Why a finite quotient operation stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +78,7 @@ fn quotient_compute_error(error: ComputeError) -> QuotientError {
         ComputeError::ExponentLimit { limit } => QuotientError::ExponentLimit { limit },
         ComputeError::DegreeLimit { .. }
         | ComputeError::TableFull
+        | ComputeError::IndexLimit
         | ComputeError::PrimesExhausted => {
             unreachable!("quotient budget operations do not report this stop")
         }
@@ -121,6 +120,49 @@ pub struct FiniteQuotient<D: Domain = crate::ring::PrimeField> {
     staircase: staircase::Staircase,
 }
 
+/// A monogenic presentation of a finite quotient.
+///
+/// For a parameter `a` with minimal polynomial `m`, evaluation at `a`
+/// identifies `K[t]/(m)` with the quotient. The variable polynomials
+/// express the original ring variables in this presentation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parametrization<D: Domain = crate::ring::PrimeField> {
+    minimal_polynomial: UnivariatePolynomial<D>,
+    variable_polynomials: Vec<UnivariatePolynomial<D>>,
+}
+
+impl<D: Domain> Parametrization<D> {
+    /// Return the monic minimal polynomial of the parameter.
+    pub fn minimal_polynomial(&self) -> &UnivariatePolynomial<D> {
+        &self.minimal_polynomial
+    }
+
+    /// Return one polynomial for each ring variable, in ring order.
+    pub fn variable_polynomials(&self) -> &[UnivariatePolynomial<D>] {
+        &self.variable_polynomials
+    }
+
+    /// Estimate heap bytes held by the parametrization and its coefficients.
+    ///
+    /// The estimate includes the variable vector, coefficient vectors, and
+    /// rational coefficient payloads. Shared ring storage is excluded.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let variable_values = self
+            .variable_polynomials
+            .iter()
+            .map(UnivariatePolynomial::estimated_heap_bytes)
+            .fold(0, usize::saturating_add);
+        self.minimal_polynomial
+            .estimated_heap_bytes()
+            .saturating_add(
+                self.variable_polynomials
+                    .capacity()
+                    .saturating_mul(size_of::<UnivariatePolynomial<D>>()),
+            )
+            .saturating_add(variable_values)
+    }
+}
+
 impl<D: Domain> FiniteQuotient<D> {
     /// The ring of the quotient.
     pub fn ring(&self) -> &crate::ring::PolynomialRing<D> {
@@ -146,6 +188,11 @@ impl<D: Domain> FiniteQuotient<D> {
     /// The vector-space dimension of the quotient over its coefficient domain.
     pub fn vector_space_dimension(&self) -> usize {
         self.staircase.basis.len()
+    }
+
+    /// Estimate heap bytes retained by the quotient and its source basis.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(size_of::<Self>())
     }
 
     /// Reduce `polynomial` to its normal-form residue.
@@ -186,7 +233,7 @@ impl<D: Domain> FiniteQuotient<D> {
         self.check_ring(left)?;
         self.check_ring(right)?;
         let limits = ComputeLimits::of_budget(&budget);
-        self.add_with_limits(left, right, &limits)
+        self.binary(left, right, &limits, 0, Polynomial::try_add_with_limits)
     }
 
     /// Multiply two polynomial residues and reduce the result.
@@ -199,7 +246,7 @@ impl<D: Domain> FiniteQuotient<D> {
         self.check_ring(left)?;
         self.check_ring(right)?;
         let limits = ComputeLimits::of_budget(&budget);
-        self.multiply_with_limits(left, right, &limits)
+        self.binary(left, right, &limits, 0, Polynomial::try_mul_with_limits)
     }
 
     /// Raise a polynomial residue to a nonnegative integer power.
@@ -211,22 +258,26 @@ impl<D: Domain> FiniteQuotient<D> {
     ) -> Result<Polynomial<D>, QuotientError> {
         self.check_ring(polynomial)?;
         let limits = ComputeLimits::of_budget(&budget);
-        let mut result = self.ring().one();
-        result = self.reduce_with_limits(&result, &limits)?;
-        let mut base = self.reduce_with_limits(polynomial, &limits)?;
+        let mut result = self.reduce_with_limits(&self.ring().one(), &limits)?;
+        if exponent == 0 {
+            return Ok(result);
+        }
+        let mut base = self.reduce_with_extra(polynomial, &limits, result.retained_bytes())?;
         let mut power = exponent;
         while power != 0 {
-            self.check_limits(
-                &limits,
-                self.retained_bytes()
-                    .saturating_add(result.retained_bytes()),
-            )?;
             if power & 1 == 1 {
-                result = self.multiply_with_limits(&result, &base, &limits)?;
+                result =
+                    self.binary(&result, &base, &limits, 0, Polynomial::try_mul_with_limits)?;
             }
             power >>= 1;
             if power != 0 {
-                base = self.multiply_with_limits(&base, &base, &limits)?;
+                base = self.binary(
+                    &base,
+                    &base,
+                    &limits,
+                    result.retained_bytes(),
+                    Polynomial::try_mul_with_limits,
+                )?;
             }
         }
         Ok(result)
@@ -235,9 +286,8 @@ impl<D: Domain> FiniteQuotient<D> {
     /// Build the matrix of multiplication by a residue class.
     ///
     /// Columns follow [`FiniteQuotient::standard_monomials`]. Column `j` contains the
-    /// coordinates of `polynomial` times basis monomial `j`. The matrix is
-    /// built on demand, and the budget covers every column and all `D²`
-    /// returned entries.
+    /// coordinates of `polynomial` times basis monomial `j`. The budget covers
+    /// all `D²` returned entries and the current reduction.
     pub fn multiplication_matrix(
         &self,
         polynomial: &Polynomial<D>,
@@ -245,89 +295,116 @@ impl<D: Domain> FiniteQuotient<D> {
     ) -> Result<MultiplicationMatrix<D>, QuotientError> {
         self.check_ring(polynomial)?;
         let limits = ComputeLimits::of_budget(&budget);
-        self.multiplication_matrix_with_limits(polynomial, &limits)
+        let mut meter = self.operator_budget(polynomial, &limits)?;
+        let mut matrix = MultiplicationMatrix::zero(
+            self.ring().clone(),
+            self.vector_space_dimension(),
+            &mut meter,
+        )
+        .map_err(quotient_compute_error)?;
+        self.fill_operator(polynomial, &mut meter, |row, column, value| {
+            matrix.put(row, column, value);
+        })?;
+        Ok(matrix)
     }
 
-    fn multiplication_matrix_with_limits(
+    fn operator_budget<'a>(
         &self,
         polynomial: &Polynomial<D>,
-        limits: &ComputeLimits,
-    ) -> Result<MultiplicationMatrix<D>, QuotientError> {
+        limits: &'a ComputeLimits,
+    ) -> Result<QuotientBudget<'a>, QuotientError> {
         let held = self
             .retained_bytes()
             .saturating_add(polynomial.retained_bytes());
-        let mut meter = QuotientBudget::new(limits, held).map_err(quotient_compute_error)?;
-        let dimension = self.vector_space_dimension();
-        let outer_bytes = dimension.saturating_mul(size_of::<Vec<Option<D::Coeff>>>());
-        meter.reserve(outer_bytes).map_err(quotient_compute_error)?;
-        let (columns, column_bytes) =
-            self.matrix_columns(polynomial, limits, dimension, &mut meter)?;
-
-        let matrix = MultiplicationMatrix::from_columns(self.ring().clone(), columns, &mut meter)
-            .map_err(quotient_compute_error);
-        meter.release(column_bytes);
-        meter.release(outer_bytes);
-        matrix
+        QuotientBudget::new(limits, held).map_err(quotient_compute_error)
     }
 
-    fn matrix_columns(
+    // Public matrices use row-major order. Krylov products traverse columns.
+    // Fill either layout directly from the nonzero terms of each residue.
+    fn fill_operator(
         &self,
         polynomial: &Polynomial<D>,
-        limits: &ComputeLimits,
-        dimension: usize,
         meter: &mut QuotientBudget<'_>,
-    ) -> Result<(MatrixColumns<D>, usize), QuotientError> {
-        let mut columns = Vec::with_capacity(dimension);
-        let mut column_bytes = 0usize;
-        for monomial in self.standard_monomials_internal() {
-            let (coordinates, bytes) =
-                self.matrix_column(polynomial, monomial, limits, dimension, meter)?;
-            column_bytes = column_bytes.saturating_add(bytes);
-            columns.push(coordinates);
+        mut write: impl FnMut(usize, usize, D::Coeff),
+    ) -> Result<(), QuotientError> {
+        if self.staircase.basis.is_empty() {
+            return Ok(());
         }
-        Ok((columns, column_bytes))
+        // The first standard monomial is 1. Reuse its column before
+        // shifting, since a shift of the unreduced input can overflow.
+        let limits = Self::nested_limits(meter.limits, meter.held())?;
+        let first = normal_form::remainder_with_limits(&self.source_basis, polynomial, &limits, 0)?;
+        if first.is_zero() {
+            return Ok(());
+        }
+        let operand = first.retained_bytes();
+        meter.reserve(operand).map_err(quotient_compute_error)?;
+        let mut store = |column, residue, meter: &mut QuotientBudget<'_>| {
+            scatter(residue, meter, |mono, value| {
+                write(self.staircase.index(mono), column, value);
+            })
+            .map_err(quotient_compute_error)
+        };
+        for (column, monomial) in self.staircase.basis.iter().enumerate().skip(1) {
+            let residue = self.shifted_column(&first, monomial, meter)?;
+            store(column, residue, meter)?;
+        }
+        meter.release(operand);
+        store(0, first, meter)?;
+        meter.check().map_err(quotient_compute_error)
     }
 
-    fn matrix_column(
+    fn shifted_column(
+        &self,
+        first: &Polynomial<D>,
+        monomial: &[u16],
+        meter: &QuotientBudget<'_>,
+    ) -> Result<Polynomial<D>, QuotientError> {
+        let limits = Self::nested_limits(meter.limits, meter.held() - first.retained_bytes())?;
+        let product = first
+            .try_mul_with_limits(&self.monomial_polynomial(monomial), &limits)
+            .map_err(quotient_arithmetic_error)?;
+        let limits = Self::nested_limits(meter.limits, meter.held())?;
+        Ok(normal_form::normal_form(
+            &self.source_basis,
+            &product,
+            &limits,
+        )?)
+    }
+
+    fn operator_columns<'a>(
         &self,
         polynomial: &Polynomial<D>,
-        monomial: &Monomial,
-        limits: &ComputeLimits,
-        dimension: usize,
-        meter: &mut QuotientBudget<'_>,
-    ) -> Result<MatrixColumn<D>, QuotientError> {
-        meter.check().map_err(quotient_compute_error)?;
-        let basis_polynomial = self.monomial_polynomial(monomial);
-        let basis_bytes =
-            size_of::<Polynomial<D>>().saturating_add(basis_polynomial.retained_bytes());
-        meter.reserve(basis_bytes).map_err(quotient_compute_error)?;
-        let product_bytes = multiply_estimate_bytes(polynomial, &basis_polynomial);
+        limits: &'a ComputeLimits,
+    ) -> Result<(QuotientBudget<'a>, Vec<CoordinateVector<D>>), QuotientError> {
+        let mut meter = self.operator_budget(polynomial, limits)?;
+        let n = self.vector_space_dimension();
+        let bytes = size_of::<CoordinateVector<D>>()
+            .saturating_add(n.saturating_mul(size_of::<Option<D::Coeff>>()));
         meter
-            .reserve(product_bytes)
+            .reserve(n.saturating_mul(bytes))
             .map_err(quotient_compute_error)?;
-        let residue = self.multiply_with_limits(polynomial, &basis_polynomial, limits);
-        meter.release(product_bytes);
-        meter.release(basis_bytes);
-        let residue = residue?;
+        let mut columns = Vec::with_capacity(n);
+        for _ in 0..n {
+            meter.check().map_err(quotient_compute_error)?;
+            columns.push(vec![None; n]);
+        }
+        self.fill_operator(polynomial, &mut meter, |row, column, value| {
+            columns[column][row] = Some(value);
+        })?;
+        Ok((meter, columns))
+    }
 
-        let residue_bytes = size_of::<Polynomial<D>>().saturating_add(residue.retained_bytes());
-        meter
-            .reserve(residue_bytes)
-            .map_err(quotient_compute_error)?;
-        let coordinates_bytes = dimension
-            .saturating_mul(size_of::<Option<D::Coeff>>())
-            .saturating_add(residue.coefficient_bytes());
-        if let Err(error) = meter.reserve(coordinates_bytes) {
-            meter.release(residue_bytes);
-            return Err(quotient_compute_error(error));
-        }
-        let coordinates =
-            self.coordinates_of_reduced(&residue, limits, polynomial.retained_bytes());
-        meter.release(residue_bytes);
-        if coordinates.is_err() {
-            meter.release(coordinates_bytes);
-        }
-        Ok((coordinates?, coordinates_bytes))
+    fn spectrum(
+        &self,
+        polynomial: &Polynomial<D>,
+        budget: Budget,
+        kind: spectra::Kind,
+    ) -> Result<UnivariatePolynomial<D>, QuotientError> {
+        self.check_ring(polynomial)?;
+        let limits = ComputeLimits::of_budget(&budget);
+        let (mut meter, columns) = self.operator_columns(polynomial, &limits)?;
+        spectra::compute(self.ring(), &columns, kind, &mut meter).map_err(quotient_compute_error)
     }
 
     /// Compute the characteristic polynomial of multiplication by a residue.
@@ -336,15 +413,7 @@ impl<D: Domain> FiniteQuotient<D> {
         polynomial: &Polynomial<D>,
         budget: Budget,
     ) -> Result<UnivariatePolynomial<D>, QuotientError> {
-        self.check_ring(polynomial)?;
-        let limits = ComputeLimits::of_budget(&budget);
-        let matrix = self.multiplication_matrix_with_limits(polynomial, &limits)?;
-        let held = self
-            .retained_bytes()
-            .saturating_add(polynomial.retained_bytes())
-            .saturating_add(matrix.heap_bytes());
-        let mut meter = QuotientBudget::new(&limits, held).map_err(quotient_compute_error)?;
-        spectra::characteristic_polynomial(&matrix, &mut meter).map_err(quotient_compute_error)
+        self.spectrum(polynomial, budget, spectra::Kind::Characteristic)
     }
 
     /// Compute the minimal polynomial of multiplication by a residue.
@@ -353,15 +422,26 @@ impl<D: Domain> FiniteQuotient<D> {
         polynomial: &Polynomial<D>,
         budget: Budget,
     ) -> Result<UnivariatePolynomial<D>, QuotientError> {
-        self.check_ring(polynomial)?;
+        self.spectrum(polynomial, budget, spectra::Kind::Minimal)
+    }
+
+    /// Express the variables as polynomials in one residue class.
+    ///
+    /// For a quotient of dimension `n`, the powers `1, a, ..., a^(n-1)` of
+    /// `parameter` must span the quotient. Otherwise the result is `None`.
+    /// Each variable polynomial has degree below `n`. The unit ideal gives
+    /// minimal polynomial `1` and zero variable polynomials.
+    ///
+    /// This computes no roots. The quotient need not be reduced.
+    pub fn parametrize(
+        &self,
+        parameter: &Polynomial<D>,
+        budget: Budget,
+    ) -> Result<Option<Parametrization<D>>, QuotientError> {
+        self.check_ring(parameter)?;
         let limits = ComputeLimits::of_budget(&budget);
-        let matrix = self.multiplication_matrix_with_limits(polynomial, &limits)?;
-        let held = self
-            .retained_bytes()
-            .saturating_add(polynomial.retained_bytes())
-            .saturating_add(matrix.heap_bytes());
-        let mut meter = QuotientBudget::new(&limits, held).map_err(quotient_compute_error)?;
-        spectra::minimal_polynomial(&matrix, &mut meter).map_err(quotient_compute_error)
+        let (mut meter, columns) = self.operator_columns(parameter, &limits)?;
+        spectra::parametrize(self, &columns, &mut meter)
     }
 
     /// Estimate bytes retained by the quotient and its source basis.
@@ -371,15 +451,8 @@ impl<D: Domain> FiniteQuotient<D> {
     /// metadata is outside the estimate.
     pub(crate) fn retained_bytes(&self) -> usize {
         size_of::<FiniteQuotient<D>>()
-            .saturating_add(staircase::retained_basis_bytes(&self.source_basis))
-            .saturating_add(staircase::retained_staircase_bytes(
-                &self.staircase,
-                self.ring().nvars(),
-            ))
-    }
-
-    pub(crate) fn standard_monomials_internal(&self) -> &[Monomial] {
-        &self.staircase.monomials
+            .saturating_add(staircase::basis_heap_bytes(&self.source_basis))
+            .saturating_add(self.staircase.retained_bytes(self.ring().nvars()))
     }
 
     pub(crate) fn reduce_with_limits(
@@ -404,8 +477,7 @@ impl<D: Domain> FiniteQuotient<D> {
                 .saturating_add(extra_bytes)
                 .saturating_add(polynomial.retained_bytes()),
         )?;
-        let division_limits =
-            Self::limits_for_division(limits, retained.saturating_add(extra_bytes))?;
+        let division_limits = Self::nested_limits(limits, retained.saturating_add(extra_bytes))?;
         let reduced = normal_form::normal_form(&self.source_basis, polynomial, &division_limits)
             .map_err(QuotientError::from)?;
         self.check_limits(
@@ -418,77 +490,38 @@ impl<D: Domain> FiniteQuotient<D> {
         Ok(reduced)
     }
 
-    fn limits_for_division(
-        limits: &ComputeLimits,
-        held: usize,
-    ) -> Result<ComputeLimits, QuotientError> {
-        let mut division_limits = limits.clone();
-        if let Some(limit) = limits.memory {
-            if held > limit {
-                return Err(QuotientError::MemoryLimitExceeded);
-            }
-            division_limits.memory = Some(limit - held);
-        }
-        Ok(division_limits)
+    fn nested_limits(limits: &ComputeLimits, held: usize) -> Result<ComputeLimits, QuotientError> {
+        limits
+            .after_reserving(held)
+            .ok_or(QuotientError::MemoryLimitExceeded)
     }
 
-    pub(crate) fn multiply_with_limits(
+    // Arithmetic charges both operands. Division charges its dividend.
+    fn binary(
         &self,
         left: &Polynomial<D>,
         right: &Polynomial<D>,
         limits: &ComputeLimits,
+        extra: usize,
+        operation: impl FnOnce(
+            &Polynomial<D>,
+            &Polynomial<D>,
+            &ComputeLimits,
+        ) -> Result<Polynomial<D>, ArithmeticError>,
     ) -> Result<Polynomial<D>, QuotientError> {
-        self.check_ring(left)?;
-        self.check_ring(right)?;
-        let retained = self.retained_bytes();
-        self.check_limits(
-            limits,
-            retained
-                .saturating_add(left.retained_bytes())
-                .saturating_add(right.retained_bytes())
-                .saturating_add(multiply_estimate_bytes(left, right)),
-        )?;
-        let product = left
-            .try_mul_with_limits(right, limits)
-            .map_err(quotient_arithmetic_error)?;
-        self.reduce_with_extra(
-            &product,
-            limits,
-            left.retained_bytes().saturating_add(right.retained_bytes()),
-        )
+        let local = Self::nested_limits(limits, self.retained_bytes().saturating_add(extra))?;
+        let value = operation(left, right, &local).map_err(quotient_arithmetic_error)?;
+        let operands = left.retained_bytes().saturating_add(right.retained_bytes());
+        self.reduce_with_extra(&value, limits, extra.saturating_add(operands))
     }
 
-    fn monomial_polynomial(&self, monomial: &Monomial) -> Polynomial<D> {
+    fn monomial_polynomial(&self, monomial: &[u16]) -> Polynomial<D> {
         Polynomial::from_sorted_terms(
             self.ring().clone(),
             vec![Term {
                 coeff: self.ring().ops().one(),
-                mono: monomial.clone(),
+                mono: Monomial::from_exps(monomial.iter().copied().collect()),
             }],
-        )
-    }
-
-    fn add_with_limits(
-        &self,
-        left: &Polynomial<D>,
-        right: &Polynomial<D>,
-        limits: &ComputeLimits,
-    ) -> Result<Polynomial<D>, QuotientError> {
-        let retained = self.retained_bytes();
-        self.check_limits(
-            limits,
-            retained
-                .saturating_add(left.retained_bytes())
-                .saturating_add(right.retained_bytes()),
-        )?;
-        let sum = left
-            .try_add_with_limits(right, limits)
-            .map_err(quotient_arithmetic_error)?;
-        self.check_limits(limits, retained.saturating_add(sum.retained_bytes()))?;
-        self.reduce_with_extra(
-            &sum,
-            limits,
-            left.retained_bytes().saturating_add(right.retained_bytes()),
         )
     }
 
@@ -498,68 +531,16 @@ impl<D: Domain> FiniteQuotient<D> {
         limits: &ComputeLimits,
     ) -> Result<CoordinateVector<D>, QuotientError> {
         let reduced = self.reduce_with_limits(polynomial, limits)?;
-        self.coordinates_of_reduced(&reduced, limits, polynomial.retained_bytes())
-    }
-
-    fn coordinates_of_reduced(
-        &self,
-        reduced: &Polynomial<D>,
-        limits: &ComputeLimits,
-        extra_bytes: usize,
-    ) -> Result<Vec<Option<D::Coeff>>, QuotientError> {
-        let coordinate_bytes = self
-            .staircase
-            .basis
-            .len()
-            .saturating_mul(size_of::<Option<D::Coeff>>())
-            .saturating_add(reduced.coefficient_bytes());
-        self.check_limits(
-            limits,
-            self.retained_bytes()
-                .saturating_add(extra_bytes)
-                .saturating_add(reduced.retained_bytes())
-                .saturating_add(coordinate_bytes),
-        )?;
-        let mut coordinates = vec![None; self.staircase.basis.len()];
-        for (term_index, (coefficient, exponents)) in reduced.terms().enumerate() {
-            if term_index.is_multiple_of(TICK) {
-                self.check_limits(
-                    limits,
-                    self.retained_bytes()
-                        .saturating_add(extra_bytes)
-                        .saturating_add(reduced.retained_bytes())
-                        .saturating_add(coordinate_bytes),
-                )?;
-            }
-            let index = self
-                .staircase
-                .index
-                .get(exponents)
-                .copied()
-                .unwrap_or_else(|| {
-                    unreachable!(
-                        "a normal-form term must occur in the completed standard-monomial index"
-                    )
-                });
-            coordinates[index] = Some(coefficient.clone());
-        }
-        let actual_coordinate_bytes = coordinates
-            .capacity()
-            .saturating_mul(size_of::<Option<D::Coeff>>())
-            .saturating_add(
-                coordinates
-                    .iter()
-                    .filter_map(Option::as_ref)
-                    .map(|coefficient| self.ring().ops().heap_bytes(coefficient))
-                    .fold(0usize, usize::saturating_add),
-            );
-        self.check_limits(
-            limits,
-            self.retained_bytes()
-                .saturating_add(extra_bytes)
-                .saturating_add(reduced.retained_bytes())
-                .saturating_add(actual_coordinate_bytes),
-        )?;
+        let mut meter = self.operator_budget(polynomial, limits)?;
+        let n = self.vector_space_dimension();
+        meter
+            .reserve(n.saturating_mul(size_of::<Option<D::Coeff>>()))
+            .map_err(quotient_compute_error)?;
+        let mut coordinates = vec![None; n];
+        scatter(reduced, &mut meter, |mono, value| {
+            coordinates[self.staircase.index(mono)] = Some(value);
+        })
+        .map_err(quotient_compute_error)?;
         Ok(coordinates)
     }
 
@@ -604,31 +585,15 @@ impl<D: Domain> GroebnerBasis<D> {
     /// allocation.
     pub fn finite_quotient(&self, budget: Budget) -> Result<FiniteQuotient<D>, QuotientError> {
         let limits = ComputeLimits::of_budget(&budget);
-        let retained = staircase::retained_basis_bytes(self);
-        if let Some(stop) = limits.stop() {
-            return Err(QuotientError::from(stop));
-        }
-        if limits
-            .memory
-            .is_some_and(|limit| retained.saturating_add(size_of::<FiniteQuotient<D>>()) > limit)
-        {
-            return Err(QuotientError::MemoryLimitExceeded);
-        }
+        let held = staircase::basis_heap_bytes(self).saturating_add(size_of::<FiniteQuotient<D>>());
+        let mut meter = QuotientBudget::new(&limits, held).map_err(quotient_compute_error)?;
         let source_basis = self.clone();
-        let staircase = staircase::build(&source_basis, &limits)?;
+        let staircase = staircase::build(&source_basis, &mut meter)?;
         Ok(FiniteQuotient {
             source_basis,
             staircase,
         })
     }
-}
-
-fn multiply_estimate_bytes<D: Domain>(left: &Polynomial<D>, right: &Polynomial<D>) -> usize {
-    let pair_count = left.terms.len().saturating_mul(right.terms.len());
-    pair_count
-        .saturating_mul(size_of::<Term<D>>().saturating_add(heap_exps_bytes(left.ring().nvars())))
-        .saturating_add(left.coefficient_bytes().saturating_mul(right.terms.len()))
-        .saturating_add(right.coefficient_bytes().saturating_mul(left.terms.len()))
 }
 
 impl From<RunError> for QuotientError {

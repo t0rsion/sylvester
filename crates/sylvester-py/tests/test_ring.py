@@ -3,7 +3,6 @@
 from fractions import Fraction
 
 import pytest
-
 import sylvester
 
 

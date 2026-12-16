@@ -1,6 +1,7 @@
 //! Ideals and the bases computed from them.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::certificate::{CertifiedGroebnerBasis, CertifyError};
 use crate::compute::{
@@ -31,12 +32,35 @@ use crate::ring::{Domain, ModularLift, PolynomialRing, PrimeField, RationalMeta,
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ideal<D: Domain = PrimeField> {
     ring: PolynomialRing<D>,
-    generators: Vec<Polynomial<D>>,
+    // Checked and certified results share the matched input.
+    generators: Arc<Vec<Polynomial<D>>>,
 }
 
 impl<D: Domain> Ideal<D> {
+    /// Check that a candidate is the reduced Gröbner basis of this ideal.
+    ///
+    /// The check tests both inclusions. The result retains the input, basis,
+    /// and exact cofactors that express the basis in the input generators.
+    /// This library check produces no independent certificate. Tracking
+    /// cofactors can cost more than computing the basis.
+    pub fn check_basis_equality(
+        &self,
+        basis: &GroebnerBasis<D>,
+        budget: Budget,
+    ) -> Result<crate::EqualityCheck<D>, crate::EqualityCheckError> {
+        crate::equality::check_basis(
+            self.clone(),
+            std::borrow::Cow::Borrowed(basis),
+            &ComputeLimits::of_budget(&budget),
+            0,
+        )
+    }
+
     pub(crate) fn new(ring: PolynomialRing<D>, generators: Vec<Polynomial<D>>) -> Self {
-        Ideal { ring, generators }
+        Ideal {
+            ring,
+            generators: Arc::new(generators),
+        }
     }
 
     /// The ring the ideal lives in.
@@ -119,26 +143,11 @@ impl Ideal<PrimeField> {
         &self,
         options: ComputeOptions,
     ) -> Result<CertifiedGroebnerBasis, CertifyError> {
-        compute::groebner_basis_certified(&self.ring, &self.generators, &options)
+        compute::groebner_basis_certified(self, &options)
     }
 }
 
 impl Ideal<Rationals> {
-    /// Check that a candidate is the reduced basis of this input ideal.
-    ///
-    /// The check tracks exact origin cofactors over `Q` and tests both
-    /// ideal inclusions. It retains the input, basis, and origin witnesses.
-    /// This is a library check, not an independent certificate. It can be
-    /// much more expensive than the multimodular computation; a finite
-    /// budget is appropriate for inputs of unknown cost.
-    pub fn check_basis_equality(
-        &self,
-        basis: &GroebnerBasis<Rationals>,
-        budget: Budget,
-    ) -> Result<crate::RationalEqualityCheck, crate::EqualityCheckError> {
-        crate::rational_check::check_basis(&self.ring, &self.generators, basis, budget)
-    }
-
     /// Certify that `basis` is the reduced Gröbner basis of this ideal.
     ///
     /// The call writes a `sylv-gb-cert-v3` certificate and runs the

@@ -154,60 +154,9 @@ fn verify_v1(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, VerifyError> {
     })
 }
 
-/// Convert an accepted v2 value without sharing any verifier arithmetic.
-fn from_v2(accepted: v2::Accepted, limits: &Limits) -> Result<VerifiedGb, VerifyError> {
-    let mut ticker = limits.ticker();
-    ticker.now()?;
-    let verified = VerifiedGb {
-        modulus: accepted.modulus,
-        nvars: accepted.nvars,
-        input: convert_v2_polynomials(accepted.input, &mut ticker)?,
-        basis: convert_v2_polynomials(accepted.basis, &mut ticker)?,
-    };
-    ticker.now()?;
-    Ok(verified)
-}
-
-fn convert_v2_polynomials(
-    raw: Vec<v2::DensePoly>,
-    ticker: &mut limits::Ticker,
-) -> Result<Vec<Poly>, VerifyError> {
-    let mut polynomials = Vec::with_capacity(raw.len());
-    for terms in raw {
-        ticker.step()?;
-        let mut converted = Vec::with_capacity(terms.len());
-        for (coefficient, exponents) in terms {
-            ticker.step()?;
-            converted.push(Term::new(coefficient, Mono::new(exponents)));
-        }
-        polynomials.push(Poly::new(converted));
-    }
-    Ok(polynomials)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn v2_conversion_checks_cancellation_after_the_obligations() {
-        let accepted = v2::Accepted {
-            modulus: 7,
-            nvars: 0,
-            input: Vec::new(),
-            basis: Vec::new(),
-        };
-        let limits = Limits {
-            cancellation: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                true,
-            ))),
-            ..Limits::default()
-        };
-        assert_eq!(
-            from_v2(accepted, &limits),
-            Err(VerifyError::DeadlineExceeded)
-        );
-    }
 
     const UNIT_IDEAL: &str = concat!(
         r#"{"schema":"sylv-gb-cert-v1","order":"grevlex-v1","modulus":7,"nvars":2,"#,

@@ -46,12 +46,18 @@ use crate::verify::{self, RationalPoly, VerifiedRationalGb, VerifyError};
 /// [`Ideal::<Rationals>::groebner_basis_certified`]: Ideal::groebner_basis_certified
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertifiedRationalBasis {
+    input: Ideal<Rationals>,
     basis: GroebnerBasis<Rationals>,
     certificate: Vec<u8>,
     affine: bool,
 }
 
 impl CertifiedRationalBasis {
+    /// The input generators matched to the accepted certificate, in order.
+    pub fn input(&self) -> &Ideal<Rationals> {
+        &self.input
+    }
+
     /// The reduced Gröbner basis the certificate carries.
     pub fn basis(&self) -> &GroebnerBasis<Rationals> {
         &self.basis
@@ -114,9 +120,8 @@ pub enum RationalCertifyError {
     /// stopped for a reason other than the deadline, the memory limit, or a
     /// limit report.
     ///
-    /// The value is [`ComputeError::TableFull`] or
-    /// [`ComputeError::PrimesExhausted`]. The writer raises
-    /// [`ComputeError::TableFull`] when a pool index passes `u32::MAX`.
+    /// The writer reports [`ComputeError::IndexLimit`] when a pool
+    /// index passes `u32::MAX`.
     Driver(ComputeError),
     /// The multimodular run that computes the auxiliary basis `H` of the
     /// homogenized generators stopped for a reason other than the deadline,
@@ -324,12 +329,15 @@ fn certify_within(
         .iter()
         .chain(basis.iter())
         .all(prime_leg::is_homogeneous);
-    let (certificate, retained) = if homogeneous {
+    let certificate = if homogeneous {
         kind_zero(ring, generators, basis, limits, held)?
     } else {
         kind_one(ring, generators, basis, options, limits, held)?
     };
 
+    // The prime certificate and any auxiliary rows drop before replay.
+    let retained = held.saturating_add(certificate.capacity());
+    within_memory(limits, retained)?;
     let width = ring.nvars() + usize::from(!homogeneous);
     let verifier = verifier_limits(certificate.len(), retained, width, limits);
     let verified = verify_candidate(
@@ -356,6 +364,7 @@ fn certify_within(
         .lift()
         .map_or(RationalMeta::Checked, |lift| RationalMeta::Lifted(*lift));
     Ok(CertifiedRationalBasis {
+        input: ideal.clone(),
         basis: GroebnerBasis::new(ring.clone(), polynomials, meta),
         certificate,
         affine: !homogeneous,
@@ -379,7 +388,7 @@ fn bind_and_rebuild(
     // comparison, and the rebuilt basis stay under the memory limit and the
     // deadline.
     let lists = Lists::of_verified(verified);
-    let held = retained.saturating_add(lists_bytes(&lists, limits, retained)?);
+    let held = retained.saturating_add(lists_bytes(&lists, limits, retained).map_err(run_failure)?);
     within_memory(limits, held)?;
     let bound = binds(&lists, ring, homogeneous, generators, basis, limits)?;
     if !bound {
@@ -462,6 +471,7 @@ fn attribute(
     };
     let lists = Lists::of_decoded(&decoded);
     let compared = lists_bytes(&lists, limits, retained)
+        .map_err(run_failure)
         .and_then(|_| binds(&lists, ring, homogeneous, generators, basis, limits));
     match compared {
         Ok(true) => rejection(error),
@@ -494,14 +504,14 @@ fn rejection(error: VerifyError) -> Failure {
     }
 }
 
-/// Write the kind 0 certificate. The second value is what the call holds.
+/// Write the kind 0 certificate.
 fn kind_zero(
     ring: &PolynomialRing<Rationals>,
     generators: &[Polynomial<Rationals>],
     basis: &[Polynomial<Rationals>],
     limits: &ComputeLimits,
     held: usize,
-) -> Result<(Vec<u8>, usize), Failure> {
+) -> Result<Vec<u8>, Failure> {
     let leg = prime_leg::prime_leg(ring, generators, basis, limits, held).map_err(leg_failure)?;
     let parts = Parts {
         kind: Kind::Homogeneous,
@@ -511,13 +521,10 @@ fn kind_zero(
         auxiliary: &[],
         prime: &leg,
     };
-    let bytes = write(&parts, limits, held.saturating_add(leg.len())).map_err(run_failure)?;
-    let retained = held.saturating_add(bytes.len());
-    within_memory(limits, retained)?;
-    Ok((bytes, retained))
+    write(&parts, limits, held.saturating_add(leg.capacity())).map_err(run_failure)
 }
 
-/// Write the kind 1 certificate. The second value is what the call holds.
+/// Write the kind 1 certificate.
 fn kind_one(
     ring: &PolynomialRing<Rationals>,
     generators: &[Polynomial<Rationals>],
@@ -525,24 +532,27 @@ fn kind_one(
     options: &RationalOptions,
     limits: &ComputeLimits,
     held: usize,
-) -> Result<(Vec<u8>, usize), Failure> {
+) -> Result<Vec<u8>, Failure> {
     let extended = extended_ring(ring)?;
     let homogenized = generators
         .iter()
         .map(|poly| homogenize(&extended, poly))
         .collect::<Result<Vec<_>, _>>()?;
-    let held = held.saturating_add(prime_leg::bytes(&homogenized));
-    within_memory(limits, held)?;
-
+    // The driver charges its borrowed generators. Only the prime leg
+    // needs the caller to retain the homogenized list.
     let driver_limits = reduced(limits, held)?;
+    let homogenized_bytes = prime_leg::bytes(&homogenized);
+    within_memory(limits, held.saturating_add(homogenized_bytes))?;
     let (auxiliary, _) =
         compute::rational_groebner_basis_within(&extended, &homogenized, options, &driver_limits)
             .map_err(|error| compute_failure(error, Failure::Auxiliary))?;
     let held = held.saturating_add(prime_leg::bytes(&auxiliary));
-    within_memory(limits, held)?;
+    let live = held.saturating_add(homogenized_bytes);
+    within_memory(limits, live)?;
 
-    let leg = prime_leg::prime_leg(&extended, &homogenized, &auxiliary, limits, held)
+    let leg = prime_leg::prime_leg(&extended, &homogenized, &auxiliary, limits, live)
         .map_err(leg_failure)?;
+    drop(homogenized);
     let parts = Parts {
         kind: Kind::Affine,
         nvars: ring.nvars(),
@@ -551,10 +561,7 @@ fn kind_one(
         auxiliary: &auxiliary,
         prime: &leg,
     };
-    let bytes = write(&parts, limits, held.saturating_add(leg.len())).map_err(run_failure)?;
-    let retained = held.saturating_add(bytes.len());
-    within_memory(limits, retained)?;
-    Ok((bytes, retained))
+    write(&parts, limits, held.saturating_add(leg.capacity())).map_err(run_failure)
 }
 
 /// The ring of the generators with one more variable, last.
@@ -652,8 +659,7 @@ fn binds(
 /// Report whether the list and the verified list hold the same terms.
 ///
 /// The comparison reads the sign and the canonical magnitude bytes of each
-/// coefficient, and the exponents. It polls the deadline between
-/// polynomials.
+/// coefficient, and the exponents.
 fn same_list(
     mine: &[Polynomial<Rationals>],
     theirs: &[RationalPoly],
@@ -666,42 +672,67 @@ fn same_list(
         if let Some(stop) = limits.stop_every(position) {
             return Err(run_failure(stop));
         }
-        if !same_poly(a, b) {
+        if !same_poly(a, b, limits).map_err(run_failure)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// The bytes the lists hold, checked against the memory limit as the sum
-/// grows.
+pub(crate) fn verified_rational_bytes(
+    verified: &VerifiedRationalGb,
+    limits: &ComputeLimits,
+) -> Result<usize, RunError> {
+    lists_bytes(&Lists::of_verified(verified), limits, 0)
+}
+
 fn lists_bytes(
     verified: &Lists<'_>,
     limits: &ComputeLimits,
     held: usize,
-) -> Result<usize, Failure> {
+) -> Result<usize, RunError> {
     let term_bytes = size_of::<verify::RationalTerm>()
         .saturating_add(verified.nvars.saturating_mul(size_of::<verify::Exp>()));
     let mut bytes = size_of::<VerifiedRationalGb>();
+    if limits
+        .memory
+        .is_some_and(|limit| held.saturating_add(bytes) > limit)
+    {
+        return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+    }
     for (position, poly) in verified.input.iter().chain(verified.basis).enumerate() {
         if let Some(stop) = limits.stop_every(position) {
-            return Err(run_failure(stop));
+            return Err(stop);
         }
-        within_memory(limits, held.saturating_add(bytes))?;
-        let coefficients = poly.terms().iter().fold(0usize, |sum, term| {
-            sum.saturating_add(
-                term.coeff()
-                    .numerator_le_bytes()
-                    .len()
-                    .saturating_add(term.coeff().denominator_le_bytes().len()),
-            )
-        });
         bytes = bytes
             .saturating_add(size_of::<RationalPoly>())
             .saturating_add(term_bytes.saturating_mul(poly.terms().len()))
-            .saturating_add(coefficients);
+            .saturating_add(coefficient_bytes(poly, limits)?);
+        if limits
+            .memory
+            .is_some_and(|limit| held.saturating_add(bytes) > limit)
+        {
+            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+        }
     }
-    within_memory(limits, held.saturating_add(bytes))?;
+    Ok(bytes)
+}
+
+pub(crate) fn coefficient_bytes(
+    poly: &RationalPoly,
+    limits: &ComputeLimits,
+) -> Result<usize, RunError> {
+    let mut bytes = 0usize;
+    for (i, term) in poly.terms().iter().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(stop);
+        }
+        // The verifier trims leading zero bytes but keeps the last limb.
+        let c = term.coeff();
+        for value in [c.numerator_le_bytes(), c.denominator_le_bytes()] {
+            bytes = bytes.saturating_add(value.len().next_multiple_of(size_of::<u64>()));
+        }
+    }
     Ok(bytes)
 }
 
@@ -724,70 +755,100 @@ fn rebuild(
         if let Some(stop) = limits.stop_every(position) {
             return Err(run_failure(stop));
         }
-        let coefficients = poly.terms().iter().fold(0usize, |sum, term| {
-            sum.saturating_add(
-                term.coeff()
-                    .numerator_le_bytes()
-                    .len()
-                    .saturating_add(term.coeff().denominator_le_bytes().len())
-                    .saturating_mul(2),
-            )
-        });
+        let coefficients = coefficient_bytes(poly, limits)
+            .map_err(run_failure)?
+            .saturating_mul(2);
         built = built
             .saturating_add(term_bytes.saturating_mul(poly.terms().len()))
             .saturating_add(coefficients);
         within_memory(limits, built)?;
-        out.push(decode(ring, poly).ok_or(Failure::InputMismatch)?);
+        out.push(
+            decode_verified(ring, poly, limits).map_err(|stop| match stop.reported() {
+                ComputeError::ExponentLimit { .. } => Failure::InputMismatch,
+                _ => run_failure(stop),
+            })?,
+        );
     }
     Ok(out)
 }
 
-pub(crate) fn same_poly(mine: &Polynomial<Rationals>, theirs: &RationalPoly) -> bool {
-    mine.terms.len() == theirs.terms().len()
-        && mine.terms.iter().rev().zip(theirs.terms()).all(|(a, b)| {
-            let coeff = b.coeff();
-            a.coeff.numer().is_negative() == coeff.is_negative()
-                && a.coeff.numer().magnitude().to_bytes_le() == coeff.numerator_le_bytes()
-                && a.coeff.denom().magnitude().to_bytes_le() == coeff.denominator_le_bytes()
-                && a.mono.exps.len() == b.mono().exps().len()
-                && a.mono
-                    .exps
-                    .iter()
-                    .zip(b.mono().exps())
-                    .all(|(&x, &y)| u32::from(x) == y)
-        })
+pub(crate) fn same_poly(
+    mine: &Polynomial<Rationals>,
+    theirs: &RationalPoly,
+    limits: &ComputeLimits,
+) -> Result<bool, RunError> {
+    if mine.terms.len() != theirs.terms().len() {
+        return Ok(false);
+    }
+    for (index, (a, b)) in mine.terms.iter().rev().zip(theirs.terms()).enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(stop);
+        }
+        let coeff = b.coeff();
+        if a.coeff.numer().is_negative() != coeff.is_negative()
+            || !same_magnitude(a.coeff.numer().magnitude(), coeff.numerator_le_bytes())
+            || !same_magnitude(a.coeff.denom().magnitude(), coeff.denominator_le_bytes())
+            || !a
+                .mono
+                .exps
+                .iter()
+                .copied()
+                .map(u32::from)
+                .eq(b.mono().exps().iter().copied())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The verifier strips all high zero bytes, including in the last limb.
+fn same_magnitude(value: &BigUint, bytes: &[u8]) -> bool {
+    value.bits().div_ceil(8) == bytes.len() as u64
+        && value
+            .iter_u64_digits()
+            .flat_map(u64::to_le_bytes)
+            .take(bytes.len())
+            .eq(bytes.iter().copied())
 }
 
 /// Read one verified polynomial back into the ring.
-fn decode(ring: &PolynomialRing<Rationals>, poly: &RationalPoly) -> Option<Polynomial<Rationals>> {
-    let terms = poly
-        .terms()
-        .iter()
-        .rev()
-        .map(|term| {
-            let coeff = term.coeff();
-            let sign = if coeff.is_negative() {
-                Sign::Minus
-            } else {
-                Sign::Plus
-            };
-            let numerator =
-                BigInt::from_biguint(sign, BigUint::from_bytes_le(coeff.numerator_le_bytes()));
-            let denominator = BigInt::from(BigUint::from_bytes_le(coeff.denominator_le_bytes()));
-            let exps = term
-                .mono()
-                .exps()
-                .iter()
-                .map(|&exp| u16::try_from(exp).ok())
-                .collect::<Option<Exps>>()?;
-            Some(Term {
-                // the verifier proved the fraction is in lowest terms.
-                coeff: BigRational::new_raw(numerator, denominator),
-                mono: Monomial::from_exps(exps),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Polynomial::from_sorted_terms(ring.clone(), terms))
+pub(crate) fn decode_verified(
+    ring: &PolynomialRing<Rationals>,
+    poly: &RationalPoly,
+    limits: &ComputeLimits,
+) -> Result<Polynomial<Rationals>, RunError> {
+    let mut terms = Vec::with_capacity(poly.terms().len());
+    for (i, term) in poly.terms().iter().rev().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(stop);
+        }
+        let coeff = term.coeff();
+        let sign = if coeff.is_negative() {
+            Sign::Minus
+        } else {
+            Sign::Plus
+        };
+        let numerator = BigInt::from_bytes_le(sign, coeff.numerator_le_bytes());
+        let denominator = BigInt::from_bytes_le(Sign::Plus, coeff.denominator_le_bytes());
+        let exps = term
+            .mono()
+            .exps()
+            .iter()
+            .map(|&exp| u16::try_from(exp))
+            .collect::<Result<Exps, _>>()
+            .map_err(|_| {
+                RunError::Compute(ComputeError::ExponentLimit {
+                    limit: DEGREE_LIMIT,
+                })
+            })?;
+        terms.push(Term {
+            // The verifier checks lowest terms.
+            coeff: BigRational::new_raw(numerator, denominator),
+            mono: Monomial::from_exps(exps),
+        });
+    }
+    Ok(Polynomial::from_sorted_terms(ring.clone(), terms))
 }
 
 fn within_memory(limits: &ComputeLimits, held: usize) -> Result<(), Failure> {
@@ -799,15 +860,9 @@ fn within_memory(limits: &ComputeLimits, held: usize) -> Result<(), Failure> {
 
 /// The limits with the memory limit lowered by `held`.
 fn reduced(limits: &ComputeLimits, held: usize) -> Result<ComputeLimits, Failure> {
-    let mut local = limits.clone();
-    if let Some(limit) = limits.memory {
-        local.memory = Some(
-            limit
-                .checked_sub(held)
-                .ok_or(Failure::MemoryLimitExceeded)?,
-        );
-    }
-    Ok(local)
+    limits
+        .after_reserving(held)
+        .ok_or(Failure::MemoryLimitExceeded)
 }
 
 fn run_failure(error: RunError) -> Failure {
@@ -1074,5 +1129,56 @@ mod tests {
             attribution(&certificate, &ring, &generators, &basis),
             Failure::Rejected(finding)
         );
+    }
+
+    #[test]
+    fn an_auxiliary_finding_requires_the_encoded_affine_basis_to_match() {
+        let ring = q_ring(&["x"]);
+        let wide = q_ring(&["x", "h"]);
+        let generators = parse(&ring, &["x + 1"]);
+        let basis = generators.clone();
+        let basis_with_h = parse(&wide, &["x*h + 1"]);
+        let auxiliary = parse(&wide, &["2*x + 2*h"]);
+        let limits = limits();
+        let verifier = verify::Limits::default();
+        let finding = VerifyError::Auxiliary {
+            index: 0,
+            fault: BasisFault::LeadNotOne,
+        };
+
+        let cases = [
+            (&basis, Failure::AuxiliaryRejected(finding.clone())),
+            (
+                &basis_with_h,
+                Failure::Defect(VerifyError::HomogenizingExponent {
+                    at: Location::Basis(0),
+                }),
+            ),
+        ];
+        for (encoded_basis, expected) in cases {
+            let parts = Parts {
+                kind: Kind::Affine,
+                nvars: 1,
+                input: &generators,
+                basis: encoded_basis,
+                auxiliary: &auxiliary,
+                prime: &[],
+            };
+            let certificate = write(&parts, &limits, 0).unwrap();
+            assert_eq!(verify::verify_rational(&certificate), Err(finding.clone()));
+            assert_eq!(
+                verify_candidate(
+                    &certificate,
+                    &verifier,
+                    &ring,
+                    false,
+                    &generators,
+                    &basis,
+                    &limits,
+                    0,
+                ),
+                Err(expected)
+            );
+        }
     }
 }

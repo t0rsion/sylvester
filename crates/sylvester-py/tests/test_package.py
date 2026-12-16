@@ -1,6 +1,7 @@
 """The package shim, the version, and the typing stubs."""
 
 import ast
+import inspect
 import pathlib
 from importlib import metadata
 
@@ -19,7 +20,7 @@ def test_the_shim_and_the_extension_export_the_same_names():
 
 def parsed_stub():
     path = pathlib.Path(sylvester.__file__).with_name("__init__.pyi")
-    return ast.parse(path.read_text())
+    return ast.parse(path.read_text(encoding="utf-8"))
 
 
 def public_members(node):
@@ -33,6 +34,9 @@ def public_members(node):
 
 def test_the_stub_declares_exactly_the_exported_classes_and_functions():
     tree = parsed_stub()
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and not node.target.id.startswith("_"):
+            assert hasattr(sylvester, node.target.id), node.target.id
     stub_classes = {
         node.name for node in tree.body if isinstance(node, ast.ClassDef)
     }
@@ -69,6 +73,12 @@ def test_the_stub_and_the_runtime_agree_on_the_members_of_each_class():
             continue
         actual = {name for name in dir(cls) if not name.startswith("_")}
         assert public_members(node) == actual, node.name
+        for member in node.body:
+            if isinstance(member, ast.FunctionDef) and member.name in actual:
+                prop = any(ast.unparse(d) == "property" for d in member.decorator_list)
+                assert prop == inspect.isdatadescriptor(getattr(cls, member.name)), (
+                    node.name, member.name
+                )
 
 
 def test_the_exception_stub_declares_the_runtime_hierarchy():

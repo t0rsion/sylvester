@@ -27,9 +27,7 @@ families are monotone in n).
 
 Rational cells (docs/rational-design.md section 11.4): the same four families,
 at the smaller sizes RATIONAL_FAMILIES names, over Q instead of F_p, with
-four tools instead of nine configs (no M2, no certified or multi-thread
-sylvester configs; there is no certified path over Q and the protocol
-runs every tool, sylvester included, at one thread). Every rational tool
+four tools. This protocol omits M2 and certified runs. Every rational tool
 runs at one thread: README.md's "Rational protocol" section says why
 sylvester's own rational run is `ComputeOptions::threads(1)`, not only
 `-t 1`/`RAYON_NUM_THREADS=1` as the prime-field cells already use.

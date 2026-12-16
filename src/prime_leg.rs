@@ -8,10 +8,11 @@
 //! verifier accepts, so the leg never writes a v1 prime section.
 //! The leg proves nothing over `Q` on its own.
 
-use crate::certificate::CertifyError;
+use crate::certificate::{CertifiedGroebnerBasis, CertifyError};
 use crate::compute::modular::primes::Sequence;
 use crate::compute::modular::usable;
 use crate::compute::{self, Backend, ComputeError, ComputeLimits, RunError};
+use crate::ideal::Ideal;
 use crate::poly::Polynomial;
 use crate::ring::rational::ClearedPolynomial;
 use crate::ring::{PolynomialRing, PrimeField, Rationals};
@@ -61,10 +62,9 @@ pub(crate) fn prime_leg(
     held: usize,
 ) -> Result<Vec<u8>, Failure> {
     let local = residual(limits, held)?;
-    let mut cleared = Vec::with_capacity(generators.len());
-    for generator in generators {
-        cleared.push(ClearedPolynomial::of(generator, &local).map_err(from_run_error)?);
-    }
+    let (cleared, held) =
+        ClearedPolynomial::clear_all(generators.iter(), &local).map_err(from_run_error)?;
+    let local = residual(&local, held)?;
     let mut sequence = Sequence::new();
     let mut tried = Vec::new();
     for index in 0..MAX_PRIMES {
@@ -72,11 +72,7 @@ pub(crate) fn prime_leg(
             .at(index, |p| usable(p, &cleared), &local)
             .map_err(from_run_error)?;
         let Some(prime) = prime else { break };
-        let field = prime_ring(ring, prime.value)?;
-        let images: Vec<Polynomial<PrimeField>> =
-            cleared.iter().map(|poly| poly.image(&field)).collect();
-        let certified = compute::certified_with_limits(&field, &images, Backend::F4, &local)
-            .map_err(from_certify_error)?;
+        let certified = certified_image(ring, prime.value, &cleared, &local)?;
         tried.push(prime.value);
         let (reduced, certificate) = certified.into_parts();
         if lead_monomials_covered(candidate, &reduced) {
@@ -102,11 +98,26 @@ fn lead_monomials_covered(
     })
 }
 
-fn prime_ring(
+fn certified_image(
     ring: &PolynomialRing<Rationals>,
     prime: u64,
-) -> Result<PolynomialRing<PrimeField>, Failure> {
-    PolynomialRing::prime_field(prime, ring.variables()).map_err(|_| Failure::PrimeRefused)
+    cleared: &[ClearedPolynomial],
+    limits: &ComputeLimits,
+) -> Result<CertifiedGroebnerBasis, Failure> {
+    let image_bytes = ClearedPolynomial::image_bytes(cleared, ring.variables(), limits)
+        .map_err(from_run_error)?;
+    let image_limits = residual(limits, image_bytes)?;
+    let field =
+        PolynomialRing::prime_field(prime, ring.variables()).map_err(|_| Failure::PrimeRefused)?;
+    let (images, _) =
+        ClearedPolynomial::images(cleared, &field, &image_limits).map_err(from_run_error)?;
+    let input = Ideal::new(field, images);
+    // The v2 recorder charges the images from its first node through emission.
+    let local = residual(
+        limits,
+        PolynomialRing::<PrimeField>::allocation_bytes(ring.variables()),
+    )?;
+    compute::certified_with_limits(&input, Backend::F4, &local).map_err(from_certify_error)
 }
 
 pub(crate) fn is_homogeneous(poly: &Polynomial<Rationals>) -> bool {
@@ -120,15 +131,9 @@ pub(crate) fn bytes(polys: &[Polynomial<Rationals>]) -> usize {
 }
 
 fn residual(limits: &ComputeLimits, held: usize) -> Result<ComputeLimits, Failure> {
-    let mut local = limits.clone();
-    if let Some(limit) = limits.memory {
-        local.memory = Some(
-            limit
-                .checked_sub(held)
-                .ok_or(Failure::MemoryLimitExceeded)?,
-        );
-    }
-    Ok(local)
+    limits
+        .after_reserving(held)
+        .ok_or(Failure::MemoryLimitExceeded)
 }
 
 fn from_run_error(error: RunError) -> Failure {

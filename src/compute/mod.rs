@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::cert::{self, WriterBudget};
 use crate::certificate::{CertifiedGroebnerBasis, CertifyError};
-use crate::ideal::GroebnerBasis;
-use crate::poly::Polynomial;
+use crate::ideal::{GroebnerBasis, Ideal};
+use crate::poly::{Exps, Monomial, Polynomial, Term};
 use crate::ring::{ModularLift, PolynomialRing, Rationals};
 use crate::verify::{self, Limits as VerifyLimits};
 
@@ -242,7 +242,8 @@ impl ComputeOptions {
     /// once, and each of those runs computes on one thread. The driver
     /// starts at most 256 of them, and
     /// [`ComputeReport::modular_concurrency`] reports the largest number
-    /// it started.
+    /// it started. After the prime runs join, the count also bounds the
+    /// rational Buchberger check.
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = (threads > 0).then_some(threads);
         self
@@ -326,9 +327,8 @@ impl RationalOptions {
     /// Take the backend, the budget, and the thread count from these
     /// options.
     ///
-    /// The thread count is the number of prime runs the driver starts at
-    /// once. Each prime run computes on one thread, so the thread count of
-    /// the whole call is the one named here.
+    /// The thread count bounds the number of concurrent prime runs and
+    /// the rational Buchberger check that runs after they join.
     pub fn compute(mut self, options: ComputeOptions) -> Self {
         self.compute = options;
         self
@@ -478,7 +478,8 @@ fn check_input_degrees(generators: &[Polynomial]) -> Result<(), RunError> {
 /// and [`ComputeError::ExponentLimit`] report an input past what this
 /// release supports, one per backend rule.
 /// [`ComputeError::TableFull`] reports an F4 run that interned more
-/// monomials than one table holds, or a certificate pool past a `u32` index.
+/// monomials than one table holds. [`ComputeError::IndexLimit`] reports
+/// a row or certificate pool that cannot be indexed by the format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeError {
     /// The deadline passed.
@@ -504,9 +505,10 @@ pub enum ComputeError {
         limit: u32,
     },
     /// An F4 monomial table reached the largest number of monomials it
-    /// holds, which is `u32::MAX - 1`. The pool of a rational certificate
-    /// raises it too, at a position that does not fit a `u32`.
+    /// holds, which is `u32::MAX - 1`.
     TableFull,
+    /// An F4 row or certificate pool needs an index outside its range.
+    IndexLimit,
     /// The multimodular rational engine ran out of primes.
     ///
     /// The prime sequence walks down from 2^31 - 1 and ends below 3. A run
@@ -531,6 +533,9 @@ impl fmt::Display for ComputeError {
             ),
             ComputeError::TableFull => {
                 f.write_str("a monomial table reached the largest number of monomials it holds")
+            }
+            ComputeError::IndexLimit => {
+                f.write_str("an F4 row or certificate pool exceeded its index range")
             }
             ComputeError::PrimesExhausted => {
                 f.write_str("the rational computation ran out of primes")
@@ -606,6 +611,26 @@ impl ComputeLimits {
         }
     }
 
+    /// Keep the absolute deadline and both cancellation flags for a nested call.
+    /// Return `None` if the outer allocations already exceed the memory limit.
+    pub(crate) fn after_reserving(&self, held: usize) -> Option<Self> {
+        let mut inner = self.clone();
+        if let Some(cap) = self.memory {
+            inner.memory = Some(cap.checked_sub(held)?);
+        }
+        Some(inner)
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || self
+                .external_cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// Report why the call stops now, or `None` to carry on.
     ///
     /// This reads the clock once every [`TICK`] items. `index` counts the
@@ -624,15 +649,7 @@ impl ComputeLimits {
     /// Cancellation flags are read before the clock, because reading the
     /// clock costs more.
     pub(crate) fn stop(&self) -> Option<RunError> {
-        let cancelled = self
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            || self
-                .external_cancel
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed));
-        if cancelled {
+        if self.cancelled() {
             return Some(RunError::Cancelled);
         }
         match self.deadline {
@@ -812,12 +829,11 @@ pub(crate) fn rational_groebner_basis_with_report(
 /// [`CertifyError::VerifierExhausted`] inside it. Neither says anything
 /// about the basis.
 pub(crate) fn groebner_basis_certified(
-    ring: &PolynomialRing,
-    generators: &[Polynomial],
+    input: &Ideal,
     options: &ComputeOptions,
 ) -> Result<CertifiedGroebnerBasis, CertifyError> {
     let limits = ComputeLimits::of(options);
-    certified_with_limits(ring, generators, options.backend, &limits)
+    certified_with_limits(input, options.backend, &limits)
 }
 
 /// Run the certified path under limits a larger call shares.
@@ -825,11 +841,12 @@ pub(crate) fn groebner_basis_certified(
 /// The limits are absolute: the deadline and the memory limit cover this
 /// call and whatever else the caller holds them for.
 pub(crate) fn certified_with_limits(
-    ring: &PolynomialRing,
-    generators: &[Polynomial],
+    input: &Ideal,
     backend: Backend,
     limits: &ComputeLimits,
 ) -> Result<CertifiedGroebnerBasis, CertifyError> {
+    let ring = input.ring();
+    let generators = input.generators();
     let (certificate, held) = match backend {
         Backend::Classic => classic_certificate(ring, generators, limits)?,
         Backend::F4 => f4_certificate(ring, generators, limits)?,
@@ -841,30 +858,52 @@ pub(crate) fn certified_with_limits(
     let verifier = verifier_limits(certificate.len(), held, ring.nvars(), limits);
     let verified = verify::verify_with_limits(&certificate, &verifier)?;
 
-    // The verifier proves the certificate consistent with the input the
-    // certificate itself carries. It cannot know which ideal the caller
-    // asked about, so the caller checks that here.
-    if verified.modulus() != ring.modulus() || verified.nvars() != ring.nvars() {
-        return Err(CertifyError::InputMismatch);
-    }
-    let decoded_input: Vec<Polynomial> = verified
-        .input()
-        .iter()
-        .map(|poly| decode(ring, poly))
-        .collect();
-    if decoded_input != generators {
-        return Err(CertifyError::InputMismatch);
-    }
+    match_prime_input(input, &verified, limits)?;
 
     let polynomials = verified
         .basis()
         .iter()
-        .map(|poly| decode(ring, poly))
-        .collect();
+        .map(|poly| {
+            decode_verified(ring, poly, limits).map_err(|stop| match stop.reported() {
+                ComputeError::ExponentLimit { .. } => CertifyError::InputMismatch,
+                other => CertifyError::WriterExhausted(other),
+            })
+        })
+        .collect::<Result<_, _>>()?;
     Ok(CertifiedGroebnerBasis::new(
+        input.clone(),
         GroebnerBasis::new(ring.clone(), polynomials, ()),
         certificate,
     ))
+}
+
+/// The certificate authenticates its own input. Compare it with the
+/// caller's ordered list, including zeros and duplicate generators.
+fn match_prime_input(
+    input: &Ideal,
+    verified: &verify::VerifiedGb,
+    limits: &ComputeLimits,
+) -> Result<(), CertifyError> {
+    let ring = input.ring();
+    let generators = input.generators();
+    if verified.modulus() != ring.modulus() || verified.nvars() != ring.nvars() {
+        return Err(CertifyError::InputMismatch);
+    }
+    if verified.input().len() != generators.len() {
+        return Err(CertifyError::InputMismatch);
+    }
+    for (index, (actual, expected)) in generators.iter().zip(verified.input()).enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(CertifyError::WriterExhausted(stop.reported()));
+        }
+        if !same_prime_poly(actual, expected, limits)
+            .map_err(|stop| CertifyError::WriterExhausted(stop.reported()))?
+        {
+            return Err(CertifyError::InputMismatch);
+        }
+    }
+
+    Ok(())
 }
 
 /// Run the classic backend and write its `sylv-gb-cert-v1` certificate.
@@ -993,24 +1032,61 @@ pub(crate) fn verifier_limits(
     }
 }
 
-/// Read one verified polynomial back into the ring.
-///
-/// The verifier accepted bytes the emitter wrote from ring polynomials, so
-/// every coefficient and every exponent came from this ring.
-fn decode(ring: &PolynomialRing, poly: &verify::Poly) -> Polynomial {
-    let terms = poly.terms().iter().map(|term| {
-        let exps: Vec<u16> = term
+pub(crate) fn same_prime_poly(
+    polynomial: &Polynomial,
+    expected: &verify::Poly,
+    limits: &ComputeLimits,
+) -> Result<bool, RunError> {
+    let terms = polynomial.terms();
+    if terms.len() != expected.terms().len() {
+        return Ok(false);
+    }
+    for (index, ((coefficient, exponents), term)) in terms.zip(expected.terms()).enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(stop);
+        }
+        if coefficient.value() != term.coeff()
+            || !exponents.iter().map(|&value| u32::from(value)).eq(term
+                .mono()
+                .exps()
+                .iter()
+                .copied())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The verifier checks reduced coefficients and strict descending order.
+/// The ring stores terms in the reverse order.
+pub(crate) fn decode_verified(
+    ring: &PolynomialRing,
+    poly: &verify::Poly,
+    limits: &ComputeLimits,
+) -> Result<Polynomial, RunError> {
+    let mut terms = Vec::with_capacity(poly.terms().len());
+    for (index, term) in poly.terms().iter().rev().enumerate() {
+        if let Some(stop) = limits.stop_every(index) {
+            return Err(stop);
+        }
+        let exps = term
             .mono()
             .exps()
             .iter()
-            // the emitter wrote exponents that came from u16 values.
-            .map(|&exp| u16::try_from(exp).expect("a certificate exponent fits a u16"))
-            .collect();
-        (term.coeff() as i64, exps)
-    });
-    ring.polynomial(terms)
-        // the emitter wrote one exponent per variable of this ring.
-        .expect("a certificate polynomial belongs to the ring that produced it")
+            .map(|&exp| u16::try_from(exp))
+            .collect::<Result<Exps, _>>()
+            .map_err(|_| {
+                RunError::Compute(ComputeError::ExponentLimit {
+                    limit: DEGREE_LIMIT,
+                })
+            })?;
+        terms.push(Term {
+            coeff: crate::Felt::from_residue(term.coeff()),
+            mono: Monomial::from_exps(exps),
+        });
+    }
+    Ok(Polynomial::from_sorted_terms(ring.clone(), terms))
 }
 
 #[cfg(test)]
@@ -1238,6 +1314,7 @@ mod tests {
         let start = Instant::now();
         groebner_basis(&ring, &system, &options).expect("no budget stops it");
         let engine = start.elapsed();
+        let ideal = ring.ideal(system).unwrap();
 
         // Halves of the engine time, so the first deadline the engine
         // fits inside leaves the writer, which costs several times more,
@@ -1245,8 +1322,7 @@ mod tests {
         for halves in [3, 4, 6] {
             let timeout = engine * halves / 2;
             let start = Instant::now();
-            let stopped =
-                groebner_basis_certified(&ring, &system, &options.clone().timeout(timeout));
+            let stopped = groebner_basis_certified(&ideal, &options.clone().timeout(timeout));
             let elapsed = start.elapsed();
             match stopped {
                 // The engine spent the deadline itself on this run. A

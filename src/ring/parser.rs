@@ -173,6 +173,7 @@ impl<'a, D: Domain> ExpressionParser<'a, D> {
 
     fn sum(&mut self) -> Result<Polynomial<D>, ExpressionError> {
         let mut result = self.product()?;
+        let mut terms = Vec::new();
         loop {
             self.skip_spaces()?;
             let subtract = match self.peek() {
@@ -181,10 +182,58 @@ impl<'a, D: Domain> ExpressionParser<'a, D> {
                 _ => break,
             };
             self.at += 1;
-            let right = self.product()?;
-            result = self.combine_sum(&result, &right, subtract)?;
+            let mut right = self.with_left(&result, Self::product)?;
+            if self.budget.limits.memory.is_some() {
+                // Under a cap, combine as we go so cancellations free space.
+                result = self.combine_sum(&result, &right, subtract)?;
+            } else {
+                // Copying a growing left operand at each plus is quadratic.
+                if subtract {
+                    for term in &mut right.terms {
+                        self.budget.tick()?;
+                        term.coeff = self.ring.ops().neg(&term.coeff);
+                    }
+                }
+                terms.append(&mut right.terms);
+            }
         }
-        Ok(result)
+        self.finish_sum(result, terms)
+    }
+
+    fn finish_sum(
+        &self,
+        mut result: Polynomial<D>,
+        mut terms: Vec<Term<D>>,
+    ) -> Result<Polynomial<D>, ExpressionError> {
+        if terms.is_empty() {
+            return Ok(result);
+        }
+        terms.append(&mut result.terms);
+        let mut terms =
+            crate::arithmetic::merge_terms(terms, self.ring.ops(), &self.budget.limits)?;
+        if terms.len() < terms.capacity() / 2 {
+            terms.shrink_to_fit();
+        }
+        Ok(Polynomial::from_sorted_terms(self.ring.clone(), terms))
+    }
+
+    // While parsing the right operand, keep the left one in the same budget.
+    fn with_left<T>(
+        &mut self,
+        left: &Polynomial<D>,
+        parse: impl FnOnce(&mut Self) -> Result<T, ExpressionError>,
+    ) -> Result<T, ExpressionError> {
+        let Some(limit) = self.budget.limits.memory else {
+            return parse(self);
+        };
+        self.budget.limits.memory = Some(
+            limit
+                .checked_sub(left.retained_bytes())
+                .ok_or(ExpressionError::MemoryLimitExceeded)?,
+        );
+        let result = parse(self);
+        self.budget.limits.memory = Some(limit);
+        result
     }
 
     fn product(&mut self) -> Result<Polynomial<D>, ExpressionError> {
@@ -195,7 +244,7 @@ impl<'a, D: Domain> ExpressionParser<'a, D> {
                 break;
             }
             self.at += 1;
-            let right = self.unary()?;
+            let right = self.with_left(&result, Self::unary)?;
             result = self.multiply(&result, &right)?;
         }
         Ok(result)
@@ -462,7 +511,7 @@ impl<'a, D: Domain> ExpressionParser<'a, D> {
             }
             exponent >>= 1;
             if exponent != 0 {
-                power = self.multiply(&power, &power)?;
+                power = self.with_left(&result, |parser| parser.multiply(&power, &power))?;
             }
         }
         self.budget.result(&result)?;

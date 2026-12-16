@@ -1,281 +1,186 @@
 //! Interreduction of a Gröbner basis to the reduced basis.
 
+use super::classic::{Track, Tracked, Untracked};
 use super::{ComputeError, ComputeLimits, RunError};
-use crate::cert::origin::{self, Origin};
-use crate::poly::{ExponentOverflow, Polynomial};
+use crate::cert::origin::Origin;
+use crate::poly::{Polynomial, Term};
 use crate::ring::{PolynomialRing, PrimeOps};
 
-/// Stop the interreduction when the budget runs out.
-///
-/// The final interreduction can cost more than the pair loop that feeds
-/// it, so it carries the same typed partiality as the engines. Both
-/// budgets off costs two comparisons per call.
-fn check_limits(
-    limits: &ComputeLimits,
-    basis: &[Polynomial],
-    origins: &[Origin],
-) -> Result<(), RunError> {
-    if let Some(stop) = limits.stop() {
-        return Err(stop);
-    }
-
-    if let Some(limit) = limits.memory {
-        let mut bytes = std::mem::size_of_val(basis);
-        bytes = bytes.saturating_add(term_bytes(basis));
-        bytes = bytes.saturating_add(std::mem::size_of_val(origins));
-        for origin in origins {
-            bytes = bytes.saturating_add(term_bytes(origin));
-        }
-        if bytes > limit {
-            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
-        }
-    }
-
-    Ok(())
-}
-
-fn term_bytes(polys: &[Polynomial]) -> usize {
-    polys.iter().map(|poly| poly.heap_bytes()).sum()
-}
-
-fn minimalize_leading_terms(mut basis: Vec<Polynomial>) -> Vec<Polynomial> {
-    basis.retain(|f| !f.is_zero());
-    if basis.len() <= 1 {
-        return basis;
-    }
-
-    // zero polynomials were filtered, so lm exists for all entries.
-    basis.sort_by(|a, b| a.lm().unwrap().cmp(b.lm().unwrap()));
-    let mut minimal: Vec<Polynomial> = Vec::with_capacity(basis.len());
-    for f in basis {
-        let Some(lm_f) = f.lm() else { continue };
-        // minimal contains only non-zero polynomials.
-        if minimal.iter().any(|g| g.lm().unwrap().divides(lm_f)) {
-            continue;
-        }
-        minimal.push(f);
-    }
-    minimal
-}
-
-/// Interreduce a Gröbner basis to the reduced basis, with no budget.
-///
-/// The input must already be a Gröbner basis: this interreduces, it does
-/// not complete.
 #[cfg(test)]
-pub(crate) fn reduced_groebner_basis(
+fn reduced_groebner_basis(ring: &PolynomialRing, basis: Vec<Polynomial>) -> Vec<Polynomial> {
+    reduced_groebner_basis_checked(ring, basis, &ComputeLimits::default()).unwrap()
+}
+
+/// Reduce an existing Gröbner basis without keeping origin cofactors.
+pub(super) fn reduced_groebner_basis_checked(
     ring: &PolynomialRing,
     basis: Vec<Polynomial>,
-) -> Vec<Polynomial> {
-    // without a budget the only error paths cannot fire.
-    reduced_groebner_basis_checked(ring, basis, &ComputeLimits::default())
-        .expect("interreduction without a budget cannot stop early")
-}
-
-/// Interreduce under a deadline and a memory cap.
-///
-/// Reports [`ComputeError::Timeout`] or
-/// [`ComputeError::MemoryLimitExceeded`] when a budget runs out here rather
-/// than in the pair loop.
-pub(crate) fn reduced_groebner_basis_checked(
-    ring: &PolynomialRing,
-    mut basis: Vec<Polynomial>,
     limits: &ComputeLimits,
 ) -> Result<Vec<Polynomial>, RunError> {
-    let ops = ring.ops();
-    basis.retain(|f| !f.is_zero());
-    basis = basis.into_iter().map(|f| f.make_monic(ops)).collect();
-
-    basis = minimalize_leading_terms(basis);
-
-    loop {
-        check_limits(limits, &basis, &[])?;
-        let mut next: Vec<Polynomial> = Vec::with_capacity(basis.len());
-        for i in 0..basis.len() {
-            check_limits(limits, &basis, &[])?;
-            let reducers: Vec<&Polynomial> = basis
-                .iter()
-                .enumerate()
-                .filter_map(|(j, g)| (i != j).then_some(g))
-                .collect();
-            let r = basis[i].normal_form_refs(&reducers, ops);
-            if !r.is_zero() {
-                next.push(r.make_monic(ops));
-            }
-        }
-
-        next = minimalize_leading_terms(next);
-        // zero polynomials were filtered, so lm exists for all entries.
-        next.sort_by(|a, b| b.lm().unwrap().cmp(a.lm().unwrap()));
-
-        let mut current = basis;
-        // zero polynomials were filtered, so lm exists for all entries.
-        current.sort_by(|a, b| b.lm().unwrap().cmp(a.lm().unwrap()));
-
-        if next == current {
-            return Ok(next);
-        }
-        basis = next;
-    }
+    let origins = vec![(); basis.len()];
+    interreduce::<Untracked>(ring, basis, origins, &[], limits).map(|(basis, _)| basis)
 }
 
-/// Interreduce and carry the origin cofactors through every step.
-///
-/// `basis` and `origins` line up: `origins[j]` names the combination of
-/// `input` that gives `basis[j]`. The result keeps that identity for the
-/// reduced basis. `input` is read only by the debug assertions.
-///
-/// This mirrors [`reduced_groebner_basis_checked`] step for step, so both
-/// return the same basis for the same argument.
-pub(crate) fn reduced_groebner_basis_tracked(
+/// Reduce an existing Gröbner basis and keep the cofactors over `input`.
+pub(super) fn reduced_groebner_basis_tracked(
     ring: &PolynomialRing,
     basis: Vec<Polynomial>,
     origins: Vec<Origin>,
     input: &[Polynomial],
     limits: &ComputeLimits,
 ) -> Result<(Vec<Polynomial>, Vec<Origin>), RunError> {
-    let ops = ring.ops();
-    let (mut basis, mut origins) = {
-        let kept: Vec<(Polynomial, Origin)> = basis
-            .into_iter()
-            .zip(origins)
-            .filter(|(f, _)| !f.is_zero())
-            .map(|(f, mut cofactors)| {
-                let monic = origin::make_monic(&f, &mut cofactors, ops);
-                (monic, cofactors)
-            })
-            .collect();
-        minimalize_leading_terms_tracked(kept)
-    };
-    debug_assert!(
-        holds_for_all(&basis, &origins, input, ops),
-        "interreduction must keep the origin identity"
-    );
-
-    loop {
-        check_limits(limits, &basis, &origins)?;
-        let mut next: Vec<(Polynomial, Origin)> = Vec::with_capacity(basis.len());
-        for i in 0..basis.len() {
-            check_limits(limits, &basis, &origins)?;
-            let (r, mut cofactors) = normal_form_excluding(&basis, &origins, i, ops)?;
-            if !r.is_zero() {
-                let monic = origin::make_monic(&r, &mut cofactors, ops);
-                debug_assert!(
-                    origin::holds(&cofactors, input, &monic, ops),
-                    "interreduction must keep the origin identity"
-                );
-                next.push((monic, cofactors));
-            }
-        }
-
-        let (mut next, mut next_origins) = minimalize_leading_terms_tracked(next);
-        sort_descending(&mut next, &mut next_origins);
-        sort_descending(&mut basis, &mut origins);
-
-        if next == basis {
-            return Ok((next, next_origins));
-        }
-        basis = next;
-        origins = next_origins;
-    }
+    interreduce::<Tracked>(ring, basis, origins, input, limits)
 }
 
-/// Drop the elements whose leading monomial another element's divides,
-/// keeping the cofactors with them.
-///
-/// This repeats the choices of [`minimalize_leading_terms`]: the same
-/// stable sort by leading monomial, the same first-wins scan.
-fn minimalize_leading_terms_tracked(
-    mut basis: Vec<(Polynomial, Origin)>,
-) -> (Vec<Polynomial>, Vec<Origin>) {
-    basis.retain(|(f, _)| !f.is_zero());
-    if basis.len() > 1 {
-        // zero polynomials were filtered, so lm exists for all entries.
-        basis.sort_by(|(a, _), (b, _)| a.lm().unwrap().cmp(b.lm().unwrap()));
-        let mut minimal: Vec<(Polynomial, Origin)> = Vec::with_capacity(basis.len());
-        for (f, cofactors) in basis {
-            let Some(lm_f) = f.lm() else { continue };
-            // minimal holds only non-zero polynomials.
-            if minimal.iter().any(|(g, _)| g.lm().unwrap().divides(lm_f)) {
-                continue;
-            }
-            minimal.push((f, cofactors));
-        }
-        basis = minimal;
-    }
-    basis.into_iter().unzip()
-}
-
-/// Sort by leading monomial, largest first, keeping the cofactors aligned.
-fn sort_descending(basis: &mut Vec<Polynomial>, origins: &mut Vec<Origin>) {
-    let mut pairs: Vec<(Polynomial, Origin)> = basis.drain(..).zip(origins.drain(..)).collect();
-    // zero polynomials were filtered, so lm exists for all entries.
-    pairs.sort_by(|(a, _), (b, _)| b.lm().unwrap().cmp(a.lm().unwrap()));
-    for (poly, cofactors) in pairs {
-        basis.push(poly);
-        origins.push(cofactors);
-    }
-}
-
-/// Reduce `basis[target]` by every other element and carry the cofactors.
-///
-/// This repeats the reducer choice of `Polynomial::normal_form_refs` over
-/// the same elements in the same order, so it returns the same remainder.
-fn normal_form_excluding(
-    basis: &[Polynomial],
-    origins: &[Origin],
-    target: usize,
-    ops: &PrimeOps,
-) -> Result<(Polynomial, Origin), ExponentOverflow> {
-    let mut poly = basis[target].clone();
-    let mut cofactors = origins[target].clone();
-    let mut remainder = poly.zero_like();
-
-    while let Some(lt_p) = poly.lt().cloned() {
-        let mut reduced = false;
-
-        for (index, g) in basis.iter().enumerate() {
-            if index == target {
-                continue;
-            }
-            let Some(lt_g) = g.lt() else { continue };
-            if lt_g.mono.divides(&lt_p.mono) {
-                let m = lt_p
-                    .mono
-                    .quotient(&lt_g.mono)
-                    // divides() implies a quotient exists.
-                    .expect("divides() implies quotient()");
-                let scale = lt_p.coeff.div(lt_g.coeff, ops.modulus());
-                poly = poly.sub_scaled_checked(g, &scale, &m, ops)?;
-                origin::sub_scaled(&mut cofactors, &origins[index], scale, &m, ops)?;
-                reduced = true;
-                break;
-            }
-        }
-
-        if !reduced {
-            let term = poly
-                .pop_lt()
-                // lt_p was Some, so poly is non-empty here.
-                .expect("polynomial should not be empty");
-            remainder.push_term(term, ops);
-        }
-    }
-
-    Ok((remainder, cofactors))
-}
-
-fn holds_for_all(
-    basis: &[Polynomial],
-    origins: &[Origin],
+fn interreduce<T: Track>(
+    ring: &PolynomialRing,
+    basis: Vec<Polynomial>,
+    origins: Vec<T::Origin>,
     input: &[Polynomial],
+    limits: &ComputeLimits,
+) -> Result<(Vec<Polynomial>, Vec<T::Origin>), RunError> {
+    let ops = ring.ops();
+    let (mut basis, mut origins) = minimal_basis::<T>(basis, origins, ops, limits)?;
+    let mut held = 0;
+    if let Some(limit) = limits.memory {
+        held = std::mem::size_of_val(basis.as_slice()).saturating_add(T::bytes(&origins));
+        for poly in &basis {
+            held = held.saturating_add(poly.retained_bytes());
+        }
+        if held > limit {
+            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+        }
+    }
+
+    // The leads form an ascending antichain. Only a smaller lead can
+    // divide a tail term. Descending traversal keeps every reducer intact.
+    for index in (0..basis.len()).rev() {
+        let (prefix, row) = basis.split_at_mut(index);
+        let (sources, origin) = origins.split_at_mut(index);
+        reduce_tail::<T>(
+            prefix,
+            &mut row[0],
+            sources,
+            &mut origin[0],
+            limits,
+            &mut held,
+        )?;
+        debug_assert!(T::holds(&origin[0], input, &row[0], ops));
+    }
+    if let Some(stop) = limits.stop() {
+        return Err(stop);
+    }
+    basis.reverse();
+    origins.reverse();
+    Ok((basis, origins))
+}
+
+/// Stable order preserves the first origin among equal leads.
+fn minimal_basis<T: Track>(
+    basis: Vec<Polynomial>,
+    origins: Vec<T::Origin>,
     ops: &PrimeOps,
-) -> bool {
-    basis.len() == origins.len()
-        && basis
-            .iter()
-            .zip(origins)
-            .all(|(poly, cofactors)| origin::holds(cofactors, input, poly, ops))
+    limits: &ComputeLimits,
+) -> Result<(Vec<Polynomial>, Vec<T::Origin>), RunError> {
+    debug_assert_eq!(basis.len(), origins.len());
+    let mut rows: Vec<_> = basis.into_iter().zip(origins).collect();
+    rows.retain(|(poly, _)| !poly.is_zero());
+    rows.sort_by(|(a, _), (b, _)| a.lm().cmp(&b.lm()));
+    let mut minimal: Vec<Polynomial> = Vec::with_capacity(rows.len());
+    let mut kept = Vec::with_capacity(rows.len());
+    'row: for (mut poly, mut origin) in rows {
+        if let Some(stop) = limits.stop() {
+            return Err(stop);
+        }
+        let lead = poly.lm().expect("zero polynomials were removed");
+        for (index, g) in minimal.iter().enumerate() {
+            if let Some(stop) = limits.stop_every(index) {
+                return Err(stop);
+            }
+            if g.lm().unwrap().divides(lead) {
+                continue 'row;
+            }
+        }
+        if poly.lc().unwrap().value() != 1 {
+            poly = T::monic(&mut origin, &poly, ops);
+        }
+        minimal.push(poly);
+        kept.push(origin);
+    }
+    Ok((minimal, kept))
+}
+
+fn reduce_tail<T: Track>(
+    prefix: &[Polynomial],
+    work: &mut Polynomial,
+    sources: &[T::Origin],
+    origin: &mut T::Origin,
+    limits: &ComputeLimits,
+    held: &mut usize,
+) -> Result<(), RunError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    // A cancellation changes only terms below the irreducible suffix.
+    let mut scratch = Vec::new();
+    let mut fixed = 1;
+    while fixed < work.terms.len() {
+        let index = work.terms.len() - fixed - 1;
+        let term = &work.terms[index];
+        let Some((i, factor)) = reducer(prefix, term, limits)? else {
+            fixed += 1;
+            continue;
+        };
+        let divisor = &prefix[i];
+        let ops = divisor.ring().ops();
+        if let Some(limit) = limits.memory {
+            // The old buffers overlap the replacement row and its cofactors.
+            let cofactors = T::origin_bytes(origin);
+            let extra = work
+                .sub_scaled_bytes(divisor, &factor.coeff, ops)
+                .saturating_add(scratch.capacity().saturating_mul(size_of::<Term>()))
+                .saturating_add(cofactors)
+                .saturating_add(T::origin_bytes(&sources[i]));
+            if held.saturating_add(extra) > limit {
+                return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+            }
+            *held -= work.retained_bytes() + cofactors;
+        }
+        work.cancel_term(index, divisor, &factor, &mut scratch)?;
+        T::sub_scaled(origin, sources, i, factor.coeff, &factor.mono, ops)?;
+        if limits.memory.is_some() {
+            *held = held
+                .saturating_add(work.retained_bytes())
+                .saturating_add(T::origin_bytes(origin));
+        }
+    }
+    Ok(())
+}
+
+fn reducer(
+    prefix: &[Polynomial],
+    term: &Term,
+    limits: &ComputeLimits,
+) -> Result<Option<(usize, Term)>, RunError> {
+    for (i, divisor) in prefix.iter().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(stop);
+        }
+        let lead = divisor.lm().expect("the minimal basis has no zero row");
+        if lead > &term.mono {
+            break;
+        }
+        if let Some(mono) = term.mono.quotient(lead) {
+            return Ok(Some((
+                i,
+                Term {
+                    mono,
+                    coeff: term.coeff,
+                },
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Report whether every S-polynomial of the basis reduces to zero over it.
@@ -283,12 +188,11 @@ fn holds_for_all(
 pub(crate) fn is_groebner_basis(basis: &[Polynomial], ops: &PrimeOps) -> bool {
     for i in 0..basis.len() {
         for j in (i + 1)..basis.len() {
-            let s = basis[i].s_polynomial(&basis[j], ops);
+            let s = basis[i].s_polynomial_checked(&basis[j], ops).unwrap();
             if s.is_zero() {
                 continue;
             }
-            let reducers: Vec<&Polynomial> = basis.iter().collect();
-            let r = s.normal_form_refs(&reducers, ops);
+            let r = crate::normal_form::normal_form(basis, &s, &ComputeLimits::default()).unwrap();
             if !r.is_zero() {
                 return false;
             }
@@ -353,6 +257,26 @@ mod tests {
             Some((1, [1u16].as_slice()))
         );
         assert!(is_groebner_basis(&reduced, ring.ops()));
+    }
+
+    #[test]
+    fn a_reduction_below_an_irreducible_term_preserves_the_suffix() {
+        let ring = PolynomialRing::prime_field(7, ["x", "y", "z"]).unwrap();
+        let basis = system(&ring, &["x^3 + y^2 + z", "z + 1"]);
+        let reduced = reduced_groebner_basis(&ring, basis);
+        assert_eq!(reduced, system(&ring, &["x^3 + y^2 - 1", "z + 1"]));
+    }
+
+    #[test]
+    fn a_replacement_row_must_fit_beside_the_basis() {
+        let ring = PolynomialRing::prime_field(7, ["x", "y", "z"]).unwrap();
+        let basis = system(&ring, &["x^3 + y^2", "y^2 + y + z + 1"]);
+        let initial = std::mem::size_of_val(&basis[..])
+            + basis.iter().map(Polynomial::retained_bytes).sum::<usize>();
+        assert_eq!(
+            super::reduced_groebner_basis_checked(&ring, basis, &limit(initial)),
+            Err(RunError::Compute(super::ComputeError::MemoryLimitExceeded)),
+        );
     }
 
     #[test]

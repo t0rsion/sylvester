@@ -1,0 +1,15 @@
+rustc 1.92.0 (ded5c06cf 2025-12-08)
+binary: rustc
+commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234
+commit-date: 2025-12-08
+host: x86_64-unknown-linux-gnu
+release: 1.92.0
+LLVM version: 21.1.3
+cargo 1.92.0 (344c4567c 2025-10-21)
+Model name:                              13th Gen Intel(R) Core(TM) i9-13900KS
+Thread(s) per core:                      2
+CPU CORE NODE SOCKET
+  0    0    0      0
+  2    1    0      0
+ 12    6    0      0
+ 14    7    0      0

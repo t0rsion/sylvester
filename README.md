@@ -2,15 +2,26 @@
 
 Gröbner bases and finite quotient algebras over prime fields and the
 rationals, available in Rust, Python, and the `sylv` command line tool.
-Compute a basis, reduce polynomials, obtain residue coordinates, and find
-minimal and characteristic polynomials of multiplication maps.
+Compute a basis, list solutions over a small prime field, or express a
+finite quotient in a single parameter.
 
 Prime-field and rational results can carry independently checked
 certificates of the basis and input ideal equality. Rational basis
 computation is a heuristic, and a certificate checks one result of it. The
 quotient operations have library tests, not independent certificates.
 
+Mathematicians and proof agents can save a computation as JSON, query it,
+and [request a Lean proof](docs/lean-receipts.md) later. Computation and
+proof export work without a Lean installation. Run Lean to check the
+generated statements. The Gröbner property has a separate certificate.
+
 ## Install
+
+For the receipt examples, build the CLI from this checkout with
+`cargo install --locked --path crates/sylvester-cli`. For Python, follow the
+[source build instructions](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-py/README.md#build-from-a-checkout).
+
+For published packages, use Cargo.
 
 ```sh
 cargo add sylvester
@@ -27,8 +38,38 @@ python -m pip install WHEEL_FILE
 ```
 
 Python packages are distributed through GitHub releases. They are not on
-PyPI. See the [Python guide](crates/sylvester-py/README.md) for supported
+PyPI. See the [Python guide](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-py/README.md) for supported
 interpreters and building from source.
+
+## Compute once and request a proof
+
+Which pairs in `F_5` have sum three and product two? Save the equations,
+basis, and certificate, then query the record.
+
+```sh
+printf 'x,y\n5\nx+y-3,x*y-2\n' > pairs.ms
+sylv certify pairs.ms -o pairs.json
+sylv points pairs.json --json
+sylv quotient pairs.json --from-basis --verify-certificate --parametrize x --json
+```
+
+The points are `[[1,2],[2,1]]` in variable order. The quotient report
+gives `x = t`, `y = 4t + 3`, and `t² + 2t + 2 = 0`. The point query
+checks all assignments. The quotient command verifies the certificate
+and matches the saved input and basis before computing the parametrization.
+The certificate covers the basis and ideal equality.
+
+To use the classification in a proof, export a Lean module from the
+same record. This example needs only Lean's `Init` library.
+
+```sh
+sylv lean pairs.json --claim points --namespace Pairs -o Pairs.lean &&
+  lean Pairs.lean
+```
+
+The theorem `Sylvester.Pairs.solutions_iff` characterizes solutions by
+membership in the list. The [worked example](docs/lean-receipts.md)
+uses it with a second receipt to prove a polynomial identity.
 
 ## A finite quotient
 
@@ -62,7 +103,8 @@ Every value comes from a `PolynomialRing<D>`, which fixes the coefficient
 domain, the variable names, and the variable order. `D` is `PrimeField`
 (the default) or `Rationals`. The monomial order is grevlex over the
 variable order, sealed and named `grevlex-v1` in every certificate. There
-is no user-supplied comparator.
+is no user-supplied comparator. A ring has at most 256 variables. Each
+exponent fits in 16 bits. A prime modulus is at most `2^31 - 1`.
 
 Over `F_p`, two backends compute the reduced basis. F4 is the default: it
 batches critical pairs by degree, builds one sparse matrix per batch over
@@ -97,8 +139,8 @@ wrong outputs, the witnesses, and the root causes. The counterexample
 tests in `tests/known_defects.rs` check the correct bases through an
 independent checker, and a randomized differential suite compares every
 backend against a self-contained Buchberger oracle. Termination of the
-classic backend has a pen-and-paper proof by Dickson's lemma. No proof
-here is machine-checked.
+classic backend has a pen-and-paper proof by Dickson's lemma. The Lean
+receipts prove statements about individual computations.
 
 Over `Q`: the driver that computes a basis is a heuristic and is not
 proven. `Ideal::<Rationals>::groebner_basis` returns a basis after a
@@ -174,7 +216,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Certification checks that result with an isolated verifier.
     let certified = qideal.certify_basis(&qbasis, RationalOptions::new())?;
     let verified = sylvester::verify::verify_rational(certified.certificate())?;
-    assert_eq!(verified.basis().len(), qbasis.len());
+    let (matched, restored) = qring.import_verified(&verified, Budget::new())?;
+    assert_eq!(matched.generators(), qideal.generators());
+    assert_eq!(&restored[..], &qbasis[..]);
 
     Ok(())
 }
@@ -186,7 +230,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 independent verifier accepts the certificate bytes the run wrote. Over
 `F_p` it returns a `CertifiedGroebnerBasis`. Over `Q` it returns a
 `CertifiedRationalBasis`, and `certify_basis` does the same for a basis the
-caller holds. `GroebnerBasis::normal_form`,
+caller holds. In either domain, `PolynomialRing::import_verified` restores
+the input and basis from an accepted certificate. The ring supplies
+variable names by position.
+
+`GroebnerBasis::normal_form`,
 `GroebnerBasis::contains`, `GroebnerBasis::hilbert_series`, and
 `GroebnerBasis::krull_dimension` work in both domains, under a `Budget`.
 Each of them is about the ideal the basis generates. Over `Q` what
@@ -205,28 +253,31 @@ reduces from the shell:
 ```
 sylv gb cyclic-7.ms
 sylv gb system.syl --modulus 1073741827 --backend classic --threads 8
-sylv gb system.text --rationals --stop contains-input --extra-primes 3
+sylv gb system.sylq --rationals --stop contains-input --extra-primes 3
 sylv certify system.ms --certificate system.cert
 sylv verify system.cert
 sylv certify --rationals --certificate x.cert system.sylq
 sylv verify x.cert
-sylv certify system.text --rationals --basis basis.text
+sylv certify system.text --basis basis.text
 sylv normal-form --basis basis.text --poly "x^2*y - 1"
 sylv member --basis basis.text --poly-file f.text
 sylv hilbert system.ms
-sylv dim system.ms --from-basis
+sylv dim basis.ms --from-basis
 sylv quotient system.text --matrix x --characteristic x --minimal x
 sylv gb system.ms --certified --out-format json --output result.json
 sylv verify result.json
 ```
 
-`hilbert` and `dim` over `Q` write an `# established:` comment above the
-value, because the value is of the ideal the lifted basis generates.
+When `hilbert` or `dim` computes a rational basis, the text output includes
+`# established:`. The value describes the ideal the basis generates.
+With `--from-basis --verify-certificate`, the command verifies the saved
+input and basis and reports `# certificate_verified: true`.
 
 It reads `ms` (msolve's format), `syl` (the benchmark format, `.sylq` for
 a rational instance), `text` (the crate's own syntax), and `json`
 (a `sylv-result-v1` computation record). It resolves one ring per command
-over every file it reads. `crates/sylvester-cli/README.md`
+over every file it reads. The
+[CLI guide](https://github.com/t0rsion/sylvester/blob/main/crates/sylvester-cli/README.md)
 documents every subcommand, the ring resolution rules, and the seven exit
 codes.
 
@@ -316,6 +367,9 @@ residue back as a `u64`.
 
 ## Certificates
 
+The [state and trust boundaries](docs/architecture.md) describe which
+checks establish each claim and what survives saving a computation.
+
 Over `F_p`, the certificate format follows the backend. The classic
 backend writes `sylv-gb-cert-v1`, canonical JSON built from the origin
 cofactors it tracks through reduction, specified in
@@ -327,29 +381,12 @@ Over `Q`, certification writes `sylv-gb-cert-v3`, specified in
 and an embedded v2 certificate. Homogeneous input uses kind 0, and
 affine input uses kind 1 through homogenization.
 
-The formats are checked by isolated verifiers that share no code with the
-engines. `verify::verify` (`sylv verify`, `sylvester.verify` in Python)
-reads v1 and v2 bytes and dispatches on the first byte.
-`verify::verify_rational` reads v3 bytes, and `sylv verify` and
-`sylvester.verify_rational` read them too. Acceptance of a v1 or v2
-certificate proves two facts over `F_p` under grevlex: the input and the
-returned basis generate the same ideal, and the basis is the reduced
-Gröbner basis of that ideal. Acceptance of a v3 certificate proves the same
-two facts over `Q`, about the input list stored in the certificate, so
-compare that list with your own. Acceptance excludes a wrong answer. It
-does not make an engine correct: an engine can still hang, exhaust its
-budget, or write a certificate the verifier rejects. Over `Q`, a call can
-also end `Inconclusive`, which is not a refutation.
-
-`benchmarks/gb-comparison/REPORT.md` holds the current record: the
-protocol, the timings against Singular, msolve, Macaulay2, and
-Groebner.jl over `F_p`, against Singular, msolve, and Groebner.jl over
-`Q`, the correctness cross-check in both domains, and the gate result
-against msolve measured in-process. The gate is over `F_p` alone; the
-rational cells are measured and recorded, not gated, because the
-per-prime cost this release runs is not the pipeline the design intends.
-The record is regenerated at the release commit; read it rather than any
-number in this file.
+The isolated verifiers share no code with the engines. Acceptance
+establishes that the encoded input and basis generate the same ideal
+and that the basis is the reduced Gröbner basis under grevlex.
+The verifiers are trusted, unproven code. To check the encoded input
+against a separate system,
+run `sylv verify result.json --against system.ms`.
 
 `verify::verify` checks stored v1 or v2 bytes. `verify::verify_with_limits`
 adds caller-supplied caps and a deadline. `verify::verify_rational` and
@@ -365,11 +402,21 @@ oracle over five prime fields. The release suite adds 166,375 exhaustive
 systems over \(\mathbb F_2\), 1,000 degree-reversal systems over
 \(\mathbb F_3\), and an `eco-8` F4-to-classic comparison.
 
-The external harness compares complete bases with Singular, msolve,
-Macaulay2, and Groebner.jl. Timings apply only to the recorded machine,
-versions, inputs, and limits. The current one-thread F4 gate passes at a
-1.06x geometric mean and a 1.19x worst cell against msolve. See
-[the comparison record][comparison-record].
+The [one-thread F4 comparison][comparison-record] times Sylvester and
+msolve in process over a prime field. The [earlier comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/REPORT.md)
+also includes Singular, Macaulay2, and Groebner.jl. Timings apply only
+to the recorded machine, versions, inputs, and limits.
+
+The [paired timings](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-paired/REPORT.md)
+compare two builds of Sylvester on identical inputs. The
+[protocol](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-paired/PROTOCOL.md)
+distinguishes library timings from full CLI runs and lists the output checks.
+
+The [CLI comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-cli/REPORT.md)
+times Sylvester, msolve, and Singular from process startup through basis
+output. It compares the complete normalized bases on each input.
+Over the rationals, the default CLI check establishes that the output
+ideal contains the input ideal. Equality requires a separate check.
 
 ## Build
 
@@ -404,5 +451,5 @@ MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and
 
 [certificate-v1]: docs/certificate-v1.md
 [certificate-v2]: docs/certificate-v2.md
-[comparison-record]: benchmarks/gb-comparison/REPORT.md
+[comparison-record]: https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-16-gate/REPORT.md
 [known-issues]: KNOWN_ISSUES.md

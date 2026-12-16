@@ -230,10 +230,27 @@ impl<D: Domain> Polynomial<D> {
         check_stop(limits)?;
         check_memory(limits, &[retained_bytes(self)?])?;
         let value = value.into();
-        let Some(scalar) = converted_scalar(self, &value, limits)? else {
-            return Ok(self.zero_like());
-        };
-        scale_nonzero(self, &scalar, limits)
+        check_scale(self, coefficient_input_bytes(&value), limits)?;
+        let scalar = self
+            .ring()
+            .ops()
+            .convert(&value)
+            .map_err(ArithmeticError::CoefficientConversion)?;
+        check_stop(limits)?;
+        match scalar {
+            Some(scalar) => scale_nonzero(self, &scalar, limits),
+            None => Ok(self.zero_like()),
+        }
+    }
+
+    /// Scale by a nonzero coefficient already reduced in this ring.
+    pub(crate) fn scale_by_nonzero(
+        &self,
+        scalar: &D::Coeff,
+        limits: &ComputeLimits,
+    ) -> Result<Self, ArithmeticError> {
+        check_scale(self, self.ring().ops().heap_bytes(scalar), limits)?;
+        scale_nonzero(self, scalar, limits)
     }
 }
 
@@ -335,29 +352,21 @@ fn scalar_heap_bound(value_bytes: usize, domain_floor: usize) -> usize {
     }
 }
 
-fn converted_scalar<D: Domain>(
+fn check_scale<D: Domain>(
     poly: &Polynomial<D>,
-    value: &Coefficient,
+    value_bytes: usize,
     limits: &ComputeLimits,
-) -> Result<Option<D::Coeff>, ArithmeticError> {
+) -> Result<(), ArithmeticError> {
     check_stop(limits)?;
     let held = retained_bytes(poly)?;
     check_memory(limits, &[held])?;
-    let value_bytes = coefficient_input_bytes(value);
     let scalar_bound = scalar_heap_bound(value_bytes, domain_heap_floor::<D>());
     let output = term_storage::<D>(poly.ring().nvars(), poly.terms.len())?;
     let coefficients = scaled_output_coefficients(poly, scalar_bound)?;
     check_memory(
         limits,
         &[held, value_bytes, scalar_bound, output, coefficients],
-    )?;
-    let scalar = poly
-        .ring()
-        .ops()
-        .convert(value)
-        .map_err(ArithmeticError::CoefficientConversion)?;
-    check_stop(limits)?;
-    Ok(scalar)
+    )
 }
 
 fn scale_nonzero<D: Domain>(
@@ -565,7 +574,11 @@ fn mul_with_extra<D: Domain>(
         return Ok(left.zero_like());
     }
     let terms = product_terms(left, right, limits)?;
-    let terms = merge_product_terms(terms, left.ring().ops(), limits)?;
+    // Multiplication by a monomial preserves order and distinctness.
+    if left.terms.len() == 1 || right.terms.len() == 1 {
+        return finish(left, terms, limits);
+    }
+    let terms = merge_terms(terms, left.ring().ops(), limits)?;
     finish(left, terms, limits)
 }
 
@@ -708,7 +721,7 @@ fn product_terms<D: Domain>(
     Ok(terms)
 }
 
-fn merge_product_terms<D: Domain>(
+pub(crate) fn merge_terms<D: Domain>(
     mut terms: Vec<Term<D>>,
     ops: &D::Ops,
     limits: &ComputeLimits,

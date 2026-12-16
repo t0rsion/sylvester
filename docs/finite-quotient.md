@@ -14,7 +14,8 @@ multiplication matrices. Operations that compute or allocate accept
 
 The certificate path is available over `F_p`. This example uses the
 structured SymPy adapter to build the input. The adapter keeps the explicit
-generator order and the exact `GF(p)` domain.
+generator order and the exact `GF(p)` domain. If SymPy is missing, run
+`python -m pip install 'sympy>=1.14,<2'` in the Sylvester environment.
 
 ```python
 import sympy as sp
@@ -123,11 +124,41 @@ assert checked.input.generators == qideal.generators
 assert [str(value) for value in checked.basis] == [str(value) for value in qbasis]
 ```
 
-The explicit
-`qideal.check_basis_equality(qbasis, timeout=..., memory_limit=...)` call checks
-both ideal inclusions over `Q` with exact rational arithmetic. It returns a
-`RationalEqualityCheck` with the candidate and its origin cofactors. This is a
-library check. Independent certificate verification is available over `F_p`.
+`ideal.check_basis_equality(basis, timeout=..., memory_limit=...)`
+checks both ideal inclusions over either coefficient domain. The returned
+`EqualityCheck` retains the input, basis, and origin cofactors.
+Independent certificates use a separate verifier for each contract.
+
+## Express all variables in one parameter
+
+For a quotient of dimension `n`, `parametrize(a)` tests whether
+`1, a, ..., a^(n-1)` span the quotient. If they do, the result gives
+the minimal polynomial of `a` and one polynomial per variable, in ring
+order. Each coefficient list starts with the constant term.
+
+```python
+import sylvester
+
+ring = sylvester.PolynomialRing.prime_field(5, ["x", "y"])
+x, y = ring.gens
+basis = ring.ideal([x + y - 3, x * y - 2]).groebner_basis()
+quotient = basis.finite_quotient()
+shape = quotient.parametrize(x)
+assert shape.minimal_polynomial.coefficients == [2, 2, 1]
+assert [p.coefficients for p in shape.variable_polynomials] == [[0, 1], [3, 4]]
+assert quotient.parametrize(x + y) is None
+```
+
+Here `x = t`, `y = 3 - t`, and `t^2 + 2*t + 2 = 0` over `F_5`.
+The powers of the constant `x + y` span only the constants.
+For the [saved example](../README.md), verify the certificate with
+`sylv quotient pairs.json --from-basis --verify-certificate --parametrize x --json`.
+
+The computation uses exact linear algebra on the successive powers of
+the parameter. Its dense working space can grow quadratically in `n`.
+It works over prime fields and the rationals, including quotients with
+nilpotents. It computes no roots. The identities hold modulo the supplied
+basis. To relate them to the input ideal, check ideal equality.
 
 ## SymPy conversion limits
 

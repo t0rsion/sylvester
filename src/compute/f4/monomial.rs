@@ -124,7 +124,7 @@ pub(crate) struct MonomialTable<L: Lanes> {
     nvars: usize,
     words: usize,
     mask_bits: usize,
-    thresholds: [u32; 32],
+    step: u32,
     coeffs: Vec<u64>,
     exps: Vec<u64>,
     meta: Vec<MonoMeta>,
@@ -139,6 +139,7 @@ impl<L: Lanes> MonomialTable<L> {
     ///
     /// This ladder suits an input whose exponents stay small. When the input
     /// carries larger exponents, use [`MonomialTable::with_max_exponent`].
+    #[cfg(test)]
     pub(crate) fn new(nvars: usize) -> Self {
         Self::with_max_exponent(nvars, 0)
     }
@@ -151,16 +152,12 @@ impl<L: Lanes> MonomialTable<L> {
     pub(crate) fn with_max_exponent(nvars: usize, max_exponent: u32) -> Self {
         let words = nvars.div_ceil(L::PER_WORD);
         let mask_bits = if nvars == 0 { 1 } else { (32 / nvars).max(1) };
-        let mut thresholds = [0u32; 32];
         let step = (max_exponent / mask_bits as u32).max(1);
-        for (k, t) in thresholds.iter_mut().enumerate() {
-            *t = k as u32 * step;
-        }
         let mut table = MonomialTable {
             nvars,
             words,
             mask_bits,
-            thresholds,
+            step,
             coeffs: hash_coefficients(nvars),
             exps: Vec::new(),
             meta: Vec::new(),
@@ -183,11 +180,6 @@ impl<L: Lanes> MonomialTable<L> {
     pub(crate) fn with_limit(mut self, limit: Option<usize>) -> Self {
         self.limit = limit;
         self
-    }
-
-    /// The number of variables every monomial of this table holds.
-    pub(crate) fn nvars(&self) -> usize {
-        self.nvars
     }
 
     /// The number of distinct monomials the table holds.
@@ -280,6 +272,16 @@ impl<L: Lanes> MonomialTable<L> {
         self.meta[a.index()].deg
     }
 
+    /// The divisor mask of `a` under another table's thresholds.
+    pub(crate) fn mask_in(&self, a: MonomialId, other: &Self) -> u32 {
+        debug_assert_eq!(self.nvars, other.nvars);
+        if self.step == other.step {
+            self.mask(a)
+        } else {
+            other.mask_of_words(self.words_at(a.index()))
+        }
+    }
+
     /// The divisor mask of `a`, for a caller that caches it next to an id.
     ///
     /// The mask belongs to this table's ladder. Never compare it against a
@@ -293,14 +295,9 @@ impl<L: Lanes> MonomialTable<L> {
     /// The hash is `sum_i r_i * e_i` with wrapping arithmetic, so it is
     /// additive: `hash(a * b) == hash(a) + hash(b)`. Two tables over the same
     /// variable count agree on it.
+    #[cfg(test)]
     pub(crate) fn hash(&self, a: MonomialId) -> u64 {
         self.meta[a.index()].hash
-    }
-
-    /// The exponent of variable `var` in `a`.
-    pub(crate) fn exponent(&self, a: MonomialId, var: usize) -> u32 {
-        debug_assert!(var < self.nvars);
-        lane::<L>(self.words_of(a), var)
     }
 
     /// Write the exponent vector of `a` into `out`, replacing its contents.
@@ -359,6 +356,16 @@ impl<L: Lanes> MonomialTable<L> {
     /// the grevlex tail order from the exponent words alone (design section
     /// 2.4 left the choice to a measurement).
     fn tail_cmp(&self, ia: usize, ib: usize) -> Ordering {
+        match self.words {
+            1 => return self.exps[ib].cmp(&self.exps[ia]),
+            2 => {
+                let (slab, _) = self.exps.as_chunks::<2>();
+                let [a_low, a_high] = slab[ia];
+                let [b_low, b_high] = slab[ib];
+                return b_high.cmp(&a_high).then(b_low.cmp(&a_low));
+            }
+            _ => {}
+        }
         let wa = self.words_at(ia);
         let wb = self.words_at(ib);
         // Variable i sits in lane i % PER_WORD of word i / PER_WORD, so a
@@ -395,59 +402,31 @@ impl<L: Lanes> MonomialTable<L> {
             .all(|(&x, &y)| nonzero_lanes::<L>(x) & nonzero_lanes::<L>(y) == 0)
     }
 
-    /// Intern the product `a * b`.
-    pub(crate) fn mul(&mut self, a: MonomialId, b: MonomialId) -> Result<MonomialId, F4Error> {
-        let (ia, ib) = (a.index() * self.words, b.index() * self.words);
-        let mut over = 0u64;
-        for k in 0..self.words {
-            // Both operands hold every lane below half the lane range, so a
-            // lanewise sum never carries into the next lane.
-            let w = self.exps[ia + k] + self.exps[ib + k];
-            over |= w & L::OVER;
-            self.scratch[k] = w;
-        }
-        if over != 0 {
-            return Err(self.overflow_error());
-        }
-        let deg = self.meta[a.index()].deg + self.meta[b.index()].deg;
-        let hash = self.meta[a.index()]
-            .hash
-            .wrapping_add(self.meta[b.index()].hash);
-        self.intern_scratch(deg, hash)
-    }
-
-    /// Intern the quotient `a / b`, or report that `b` does not divide `a`.
-    pub(crate) fn quotient(
+    /// Intern `a / b` when `a` is in the destination and `b` is in another table.
+    ///
+    /// The packed words make the divisibility check independent of the two
+    /// tables' mask ladders. The destination receives only the quotient.
+    pub(crate) fn quotient_external(
         &mut self,
         a: MonomialId,
+        den: &Self,
         b: MonomialId,
     ) -> Result<Option<MonomialId>, F4Error> {
-        if !self.divides(b, a) {
+        debug_assert_eq!(self.nvars, den.nvars, "tables must share nvars");
+        let base = a.index() * self.words;
+        let wb = den.words_at(b.index());
+        let (da, db) = (self.meta[a.index()].deg, den.meta[b.index()].deg);
+        if db > da || !divides_words::<L>(wb, &self.exps[base..base + self.words]) {
             return Ok(None);
         }
-        let (ia, ib) = (a.index() * self.words, b.index() * self.words);
-        for k in 0..self.words {
-            // Every lane of b is at most the matching lane of a, so no borrow
-            // crosses a lane.
-            let w = self.exps[ia + k] - self.exps[ib + k];
-            self.scratch[k] = w;
+        // Divisibility rules out a borrow across lanes.
+        for (k, &word) in wb.iter().enumerate() {
+            self.scratch[k] = self.exps[base + k] - word;
         }
-        let deg = self.meta[a.index()].deg - self.meta[b.index()].deg;
         let hash = self.meta[a.index()]
             .hash
-            .wrapping_sub(self.meta[b.index()].hash);
-        self.intern_scratch(deg, hash).map(Some)
-    }
-
-    /// Intern the least common multiple of `a` and `b`.
-    pub(crate) fn lcm(&mut self, a: MonomialId, b: MonomialId) -> Result<MonomialId, F4Error> {
-        let (ia, ib) = (a.index() * self.words, b.index() * self.words);
-        for k in 0..self.words {
-            let w = lane_max::<L>(self.exps[ia + k], self.exps[ib + k]);
-            self.scratch[k] = w;
-        }
-        let (deg, hash) = self.degree_and_hash_of_scratch();
-        self.intern_scratch(deg, hash)
+            .wrapping_sub(den.meta[b.index()].hash);
+        self.intern_scratch(da - db, hash).map(Some)
     }
 
     /// Intern the product of `lhs` in this table and `rhs_id` in `rhs`.
@@ -466,6 +445,7 @@ impl<L: Lanes> MonomialTable<L> {
         debug_assert_eq!(self.nvars, rhs.nvars, "tables must share nvars");
         let base = lhs.index() * self.words;
         let other = rhs.words_at(rhs_id.index());
+        // Each lane uses at most half its range, so a sum never carries into the next.
         let mut over = 0u64;
         for (k, &rhs_word) in other.iter().enumerate() {
             let w = self.exps[base + k] + rhs_word;
@@ -494,7 +474,18 @@ impl<L: Lanes> MonomialTable<L> {
         self.index.insert_unique(0, 0, |&i| meta[i as usize].hash);
     }
 
-    fn words_of(&self, a: MonomialId) -> &[u64] {
+    pub(super) fn column_words(&self) -> usize {
+        self.words
+    }
+
+    /// The seed and lane width agree with the table that packed this column.
+    pub(super) fn intern_column(&mut self, words: &[u64]) -> Result<MonomialId, F4Error> {
+        self.scratch.copy_from_slice(words);
+        let (deg, hash) = self.degree_and_hash_of_scratch();
+        self.intern_scratch(deg, hash)
+    }
+
+    pub(super) fn words_of(&self, a: MonomialId) -> &[u64] {
         self.words_at(a.index())
     }
 
@@ -535,27 +526,20 @@ impl<L: Lanes> MonomialTable<L> {
                 continue;
             }
             let base = (i % 32) * self.mask_bits;
-            for k in 0..self.mask_bits {
-                // The ladder is nondecreasing, so the first threshold the
-                // exponent fails ends the group.
-                if e <= self.thresholds[k] {
-                    break;
-                }
-                mask |= 1 << (base + k);
-            }
+            // Exactly ceil(e / step) thresholds k * step lie below e.
+            let levels = if self.step == 1 {
+                e
+            } else {
+                e.div_ceil(self.step)
+            };
+            let levels = (levels as usize).min(self.mask_bits);
+            mask |= (u32::MAX >> (32 - levels)) << base;
         }
         mask
     }
 
     fn intern_scratch(&mut self, deg: u32, hash: u64) -> Result<MonomialId, F4Error> {
-        let scratch = std::mem::take(&mut self.scratch);
-        let interned = self.intern_words(&scratch, deg, hash);
-        self.scratch = scratch;
-        interned
-    }
-
-    /// Intern packed words that do not alias the exponent slab.
-    fn intern_words(&mut self, words: &[u64], deg: u32, hash: u64) -> Result<MonomialId, F4Error> {
+        let words = &self.scratch;
         debug_assert_eq!(words.len(), self.words);
         debug_assert_eq!(
             words.iter().fold(0, |acc, w| acc | (w & L::GUARD)),
@@ -564,16 +548,28 @@ impl<L: Lanes> MonomialTable<L> {
         );
         let width = self.words;
         let slab = &self.exps;
-        if let Some(&found) = self
-            .index
-            .find(hash, |&i| &slab[i as usize * width..][..width] == words)
-        {
+        let found = match words.as_slice() {
+            [word] => {
+                let key = *word;
+                self.index.find(hash, |&i| slab[i as usize] == key)
+            }
+            [low, high] => {
+                let key = [*low, *high];
+                let (slab, _) = slab.as_chunks::<2>();
+                self.index.find(hash, |&i| slab[i as usize] == key)
+            }
+            _ => self
+                .index
+                .find(hash, |&i| &slab[i as usize * width..][..width] == words),
+        };
+        if let Some(&found) = found {
             return Ok(MonomialId(found));
         }
         if self.meta.len() >= (u32::MAX - 1) as usize {
             return Err(F4Error::TableFull);
         }
         self.reserve_one()?;
+        let words = &self.scratch;
         let id = self.meta.len() as u32;
         let mask = self.mask_of_words(words);
         self.exps.extend_from_slice(words);
@@ -628,34 +624,6 @@ pub(crate) fn lcm_into<L: Lanes>(
     dst.intern_scratch(deg, hash)
 }
 
-/// Intern `a / b` into `dst`, with `a` in `num` and `b` in `den`.
-///
-/// The two source tables may hold different ladders, so the divisibility test
-/// here uses the degree and the packed words only, never a mask.
-pub(crate) fn quotient_into<L: Lanes>(
-    dst: &mut MonomialTable<L>,
-    num: &MonomialTable<L>,
-    a: MonomialId,
-    den: &MonomialTable<L>,
-    b: MonomialId,
-) -> Result<Option<MonomialId>, F4Error> {
-    debug_assert_eq!(dst.nvars, num.nvars, "tables must share nvars");
-    debug_assert_eq!(dst.nvars, den.nvars, "tables must share nvars");
-    let wa = num.words_at(a.index());
-    let wb = den.words_at(b.index());
-    let (da, db) = (num.meta[a.index()].deg, den.meta[b.index()].deg);
-    if db > da || !divides_words::<L>(wb, wa) {
-        return Ok(None);
-    }
-    for k in 0..dst.words {
-        dst.scratch[k] = wa[k] - wb[k];
-    }
-    let hash = num.meta[a.index()]
-        .hash
-        .wrapping_sub(den.meta[b.index()].hash);
-    dst.intern_scratch(da - db, hash).map(Some)
-}
-
 /// Report whether the packed monomial `a` divides the packed monomial `b`.
 fn divides_words<L: Lanes>(a: &[u64], b: &[u64]) -> bool {
     // The guard bit of every lane of b is clear, so setting it gives each lane
@@ -677,15 +645,10 @@ fn nonzero_lanes<L: Lanes>(w: u64) -> u64 {
 
 /// The lanewise maximum of two packed words.
 fn lane_max<L: Lanes>(a: u64, b: u64) -> u64 {
-    let mask = lane_mask::<L>();
-    let mut out = 0u64;
-    for slot in 0..L::PER_WORD {
-        let shift = slot as u32 * L::BITS;
-        let x = (a >> shift) & mask;
-        let y = (b >> shift) & mask;
-        out |= x.max(y) << shift;
-    }
-    out
+    let guards = ((a | L::GUARD) - b) & L::GUARD;
+    // A surviving guard marks a lane where a >= b. Fill its lower bits.
+    let select_a = guards - (guards >> (L::BITS - 1));
+    (a & select_a) | (b & !select_a)
 }
 
 fn lane_mask<L: Lanes>() -> u64 {
@@ -730,6 +693,31 @@ mod tests {
     use super::*;
     use crate::poly::Monomial;
     use proptest::prelude::*;
+
+    // Exercise the same table boundaries as symbolic preprocessing.
+    impl<L: Lanes> MonomialTable<L> {
+        fn mul(&mut self, a: MonomialId, b: MonomialId) -> Result<MonomialId, F4Error> {
+            let mut other = Self::new(self.nvars);
+            let b = intern_from(&mut other, self, b)?;
+            self.mul_external(a, &other, b)
+        }
+
+        fn quotient(
+            &mut self,
+            a: MonomialId,
+            b: MonomialId,
+        ) -> Result<Option<MonomialId>, F4Error> {
+            let mut other = Self::new(self.nvars);
+            let b = intern_from(&mut other, self, b)?;
+            self.quotient_external(a, &other, b)
+        }
+
+        fn lcm(&mut self, a: MonomialId, b: MonomialId) -> Result<MonomialId, F4Error> {
+            let mut dst = Self::new(self.nvars);
+            let m = lcm_into(&mut dst, self, a, b)?;
+            intern_from(self, &dst, m)
+        }
+    }
 
     /// The public monomial of `src/poly.rs`, the reference for every operation.
     fn reference(exps: &[u32]) -> Monomial {
@@ -1047,7 +1035,7 @@ mod tests {
     fn cross_store_operations_match_one_table() {
         let mut basis = MonomialTable::<Lanes8>::with_max_exponent(4, 12);
         let mut symbolic = MonomialTable::<Lanes8>::with_max_exponent(4, 60);
-        assert_ne!(basis.thresholds, symbolic.thresholds);
+        assert_ne!(basis.step, symbolic.step);
 
         let a = basis.intern(&[3, 1, 0, 5]).unwrap();
         let b = basis.intern(&[1, 4, 0, 2]).unwrap();
@@ -1087,15 +1075,18 @@ mod tests {
         divisor: MonomialId,
     ) {
         let left = basis.intern(&[3, 1, 0, 5]).unwrap();
-        let inside = basis.quotient(left, divisor).unwrap();
-        let across = quotient_into(symbolic, basis, left, basis, divisor).unwrap();
-        assert_eq!(inside.is_none(), across.is_none());
-        let numerator = basis.intern(&[4, 5, 0, 7]).unwrap();
-        let inside = basis.quotient(numerator, divisor).unwrap().unwrap();
-        let across = quotient_into(symbolic, basis, numerator, basis, divisor)
+        let left = intern_from(symbolic, basis, left).unwrap();
+        assert_eq!(
+            symbolic.quotient_external(left, basis, divisor).unwrap(),
+            None
+        );
+        let numerator = symbolic.intern(&[4, 5, 0, 7]).unwrap();
+        let quotient = symbolic
+            .quotient_external(numerator, basis, divisor)
             .unwrap()
             .unwrap();
-        assert_eq!(exps_of(symbolic, across), exps_of(basis, inside));
+        assert_eq!(exps_of(symbolic, quotient), vec![3, 1, 0, 5]);
+        assert_eq!(quotient, left);
     }
 
     fn check_cross_product(

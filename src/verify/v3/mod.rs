@@ -160,10 +160,7 @@ impl VerifiedRationalGb {
     }
 }
 
-/// The input and basis lists a v3 certificate carries, decoded and checked
-/// for nothing beyond what decoding checks.
-///
-/// No obligation of the contract has run on these values.
+/// The decoded input and basis lists used to attribute a v3 rejection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DecodedRationalLists {
     nvars: usize,
@@ -191,10 +188,10 @@ impl DecodedRationalLists {
 }
 
 /// Decode the kind, the variable count, the input list, and the basis list
-/// under the caps of the verifier. No obligation runs.
+/// under the caps of the verifier.
 ///
-/// The decoder and the caps are those of [`verify_with_limits`], so bytes
-/// that exhaust a cap here exhaust it there.
+/// Before dropping the last coordinate of a kind 1 list, check that the
+/// homogenizing exponent is zero in every term.
 pub(crate) fn decode_lists(
     bytes: &[u8],
     limits: &Limits,
@@ -219,11 +216,18 @@ fn decode_lists_within(bytes: &[u8], limits: &Limits) -> Result<DecodedRationalL
     meter.poll()?;
     let sections = decode::sections(bytes, &header, limits, &mut meter)?;
     let affine = header.kind == 1;
+    if affine {
+        affine::check_free_of_h(&mut meter, &sections.input, Location::Input)?;
+        affine::check_free_of_h(&mut meter, &sections.basis, Location::Basis)?;
+    }
+    let (input, basis) = sections.into_lists(&mut meter);
+    let input = convert(input, header.nvars, affine, &mut meter)?;
+    let basis = convert(basis, header.nvars, affine, &mut meter)?;
     Ok(DecodedRationalLists {
         nvars: header.nvars,
         affine,
-        input: convert(sections.input, header.nvars, affine, &mut meter)?,
-        basis: convert(sections.basis, header.nvars, affine, &mut meter)?,
+        input,
+        basis,
     })
 }
 
@@ -284,13 +288,14 @@ fn check_with(
         )?
     };
 
+    let (input, basis) = sections.into_lists(meter);
     let affine = header.kind == 1;
     let verified = VerifiedRationalGb {
         prime,
         nvars: header.nvars,
         affine,
-        input: convert(sections.input, header.nvars, affine, meter)?,
-        basis: convert(sections.basis, header.nvars, affine, meter)?,
+        input: convert(input, header.nvars, affine, meter)?,
+        basis: convert(basis, header.nvars, affine, meter)?,
     };
     meter.poll()?;
     Ok(verified)
@@ -350,17 +355,20 @@ fn convert(
     affine: bool,
     meter: &mut Meter,
 ) -> Result<Vec<RationalPoly>, VerifyError> {
+    let source_bytes = polys.len().saturating_mul(size_of::<QPoly>());
     meter.hold_live(polys.len().saturating_mul(size_of::<RationalPoly>()))?;
     let mut out = Vec::with_capacity(polys.len());
     for f in polys {
+        meter.charge(1)?;
         let mut price = 0usize;
         for t in &f.terms {
+            meter.charge(1)?;
             price = price.saturating_add(meter.term_price(&t.coeff));
         }
         meter.hold_live(price)?;
         let mut terms = Vec::with_capacity(f.terms.len());
         for t in f.terms {
-            meter.charge(t.coeff.limb_len() as u64 + 1)?;
+            meter.charge(t.coeff.limb_len() as u64 + meter.mono_cost())?;
             let mono = if affine {
                 Mono::new(t.mono.exps()[..nvars].to_vec())
             } else {
@@ -371,8 +379,10 @@ fn convert(
                 mono,
             });
         }
+        meter.release_live(price);
         out.push(RationalPoly { terms });
     }
+    meter.release_live(source_bytes);
     Ok(out)
 }
 
@@ -439,5 +449,26 @@ mod tests {
                 "{name}: one byte under the least cap stops the run"
             );
         }
+    }
+
+    #[test]
+    fn final_conversion_releases_decoded_storage() {
+        let bytes = fixture("affine");
+        let limits = Limits::default();
+        let mut meter = Meter::new(&limits);
+        let verified = check_with(&bytes, &limits, &mut meter).expect("fixture passes");
+        let terms = verified
+            .input
+            .iter()
+            .chain(&verified.basis)
+            .flat_map(|poly| poly.terms.iter())
+            .map(|term| {
+                meter.term_price_of_bytes(term.coeff.numerator.len(), term.coeff.denominator.len())
+            })
+            .sum::<usize>();
+        let expected = (verified.input.len() + verified.basis.len())
+            .saturating_mul(size_of::<RationalPoly>())
+            .saturating_add(terms);
+        assert_eq!(meter.live(), expected);
     }
 }

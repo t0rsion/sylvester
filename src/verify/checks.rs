@@ -121,6 +121,7 @@ fn check_poly_matrix(
     budget: &mut Budget,
 ) -> Result<(), VerifyError> {
     for (outer, entry) in entries.iter().enumerate() {
+        budget.step()?;
         for (inner, poly) in entry.iter().enumerate() {
             check_poly(poly, location(outer, inner), nvars, modulus, budget)?;
         }
@@ -135,6 +136,7 @@ fn check_spair_encodings(
     budget: &mut Budget,
 ) -> Result<(), VerifyError> {
     for entry in spairs {
+        budget.step()?;
         let i = usize::try_from(entry.i).unwrap_or(usize::MAX);
         let j = usize::try_from(entry.j).unwrap_or(usize::MAX);
         for (basis, poly) in entry.cofactors.iter().enumerate() {
@@ -157,6 +159,7 @@ fn check_poly(
     modulus: u64,
     budget: &mut Budget,
 ) -> Result<(), VerifyError> {
+    budget.step()?;
     let fault = |fault| Err(VerifyError::Polynomial { at, fault });
     for (index, term) in poly.terms().iter().enumerate() {
         budget.step()?;
@@ -309,7 +312,7 @@ fn combination(
         if cofactor.is_zero() || generator.is_zero() {
             continue;
         }
-        let live = sum.terms().len();
+        let live = sum.terms.capacity();
         let product = algebra::mul(cofactor, generator, modulus, budget, live)?;
         sum = algebra::add(sum, product, modulus, budget, 0)?;
     }
@@ -521,7 +524,7 @@ fn check_spair(
         if let Some(product) =
             checked_spair_product(&bound, summand, cofactor, element, &sum, budget)?
         {
-            sum = algebra::add(sum, product, modulus, budget, target.terms().len())?;
+            sum = algebra::add(sum, product, modulus, budget, target.terms.capacity())?;
         }
     }
     if sum != target {
@@ -548,7 +551,7 @@ fn checked_spair_product(
     if cofactor.is_zero() || element.is_zero() {
         return Ok(None);
     }
-    let live = bound.target.terms().len() + sum.terms().len();
+    let live = bound.target.terms.capacity() + sum.terms.capacity();
     let product = algebra::mul(cofactor, element, bound.modulus, budget, live)?;
     if product
         .lm()

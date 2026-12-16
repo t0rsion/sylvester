@@ -578,3 +578,15 @@ fn a_limit_that_holds_the_emission_changes_no_byte() {
     .expect("the basis holds inside the limit");
     assert_eq!(free, bounded);
 }
+
+#[test]
+fn division_reports_tail_exponent_overflow() {
+    let divisor = one("x^65535 + y^65535");
+    let input = one("x^65535*y");
+    assert!(matches!(
+        divide(&input, &[divisor], &ops(), &budget()),
+        Err(CertifyError::Engine(ComputeError::ExponentLimit {
+            limit: 65535
+        }))
+    ));
+}

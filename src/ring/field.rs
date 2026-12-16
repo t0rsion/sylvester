@@ -260,14 +260,18 @@ impl Domain for PrimeField {
 
 /// The representative of `value` in `[0, p)`.
 pub(crate) fn residue(value: &BigInt, p: u64) -> u64 {
-    let modulus = BigInt::from(p);
-    let mut rest = value % &modulus;
-    if rest.is_negative() {
-        rest += &modulus;
+    // With p below 2^31, appending a 32-bit digit fits in one u64.
+    debug_assert!(p < 1 << 32);
+    let rest = value
+        .magnitude()
+        .iter_u32_digits()
+        .rev()
+        .fold(0u64, |r, digit| ((r << 32) | u64::from(digit)) % p);
+    if value.is_negative() && rest != 0 {
+        p - rest
+    } else {
+        rest
     }
-    debug_assert!(!rest.is_negative());
-    // the value is below the modulus, which is below 2^31.
-    u64::try_from(rest).expect("a residue below the modulus fits a u64")
 }
 
 /// Multiply two values below `n`, modulo `n`, for `n` up to `u64::MAX`.
@@ -349,7 +353,23 @@ fn pow_mod(base: u64, mut exponent: u64, n: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Felt, is_prime};
+    use super::{BigInt, Felt, is_prime, residue};
+
+    #[test]
+    fn signed_residues_match_bigint_remainders() {
+        let mut n = BigInt::from(0);
+        let mut seed = 23u32;
+        for _ in 0..64 {
+            for p in [2u64, 3, 65537, 2147483647] {
+                for value in [&n, &-&n, &(&n * p)] {
+                    let expected = ((value % p) + p) % p;
+                    assert_eq!(BigInt::from(residue(value, p)), expected);
+                }
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            n = (n << 32) + seed;
+        }
+    }
 
     #[test]
     fn new_reduces_into_the_field() {

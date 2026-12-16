@@ -11,8 +11,6 @@
 //! take a charge closure instead: each of their integer steps charges its
 //! own cost before it runs, so a caller's meter sees the work as it
 //! happens. The plain forms of those operations are for tests.
-// The v3 verifier is the consumer of these items.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::cmp::Ordering;
 
@@ -81,19 +79,31 @@ fn gcd_tail_cost(long: usize) -> u64 {
     len_u64(long).saturating_add(128)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Limbs {
+    Inline([u64; 2]),
+    Heap(Vec<u64>),
+}
+
 /// An unsigned integer of unbounded size.
 ///
-/// The limbs are little-endian base 2^64. The top limb is nonzero, and zero
-/// is the empty vector.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+/// The limbs are little-endian base 2^64. The limb slice excludes high
+/// zero words. Values of at most two limbs use inline storage.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Natural {
-    limbs: Vec<u64>,
+    limbs: Limbs,
+}
+
+impl Default for Natural {
+    fn default() -> Self {
+        Natural::zero()
+    }
 }
 
 impl Natural {
     /// The number zero.
     pub(crate) fn zero() -> Self {
-        Natural { limbs: Vec::new() }
+        Natural::from_u64(0)
     }
 
     /// The number one.
@@ -103,7 +113,21 @@ impl Natural {
 
     /// Build from one machine word.
     pub(crate) fn from_u64(x: u64) -> Self {
-        Natural::from_limbs(vec![x])
+        Natural::from_u128(u128::from(x))
+    }
+
+    fn from_u128(x: u128) -> Self {
+        Natural {
+            limbs: Limbs::Inline([x as u64, (x >> u64::BITS) as u64]),
+        }
+    }
+
+    fn inline_values(&self, other: &Self) -> Option<(u128, u128)> {
+        let (Limbs::Inline(a), Limbs::Inline(b)) = (&self.limbs, &other.limbs) else {
+            return None;
+        };
+        let widen = |[low, high]: [u64; 2]| u128::from(low) | (u128::from(high) << u64::BITS);
+        Some((widen(*a), widen(*b)))
     }
 
     /// Build from little-endian limbs. High zero limbs are dropped.
@@ -111,6 +135,12 @@ impl Natural {
         while limbs.last() == Some(&0) {
             limbs.pop();
         }
+        let limbs = match limbs.as_slice() {
+            [] => return Natural::zero(),
+            [low] => return Natural::from_u64(*low),
+            [low, high] => Limbs::Inline([*low, *high]),
+            _ => Limbs::Heap(limbs),
+        };
         Natural { limbs }
     }
 
@@ -121,6 +151,11 @@ impl Natural {
     pub(crate) fn from_le_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.last() == Some(&0) {
             return None;
+        }
+        let mut inline = [0; size_of::<u128>()];
+        if bytes.len() <= inline.len() {
+            inline[..bytes.len()].copy_from_slice(bytes);
+            return Some(Natural::from_u128(u128::from_le_bytes(inline)));
         }
         let limbs = bytes
             .chunks(8)
@@ -137,7 +172,7 @@ impl Natural {
 
     /// The canonical little-endian bytes. Zero is the empty vector.
     pub(crate) fn to_le_bytes(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = self.limbs.iter().flat_map(|l| l.to_le_bytes()).collect();
+        let mut out: Vec<u8> = self.limbs().iter().flat_map(|l| l.to_le_bytes()).collect();
         while out.last() == Some(&0) {
             out.pop();
         }
@@ -145,30 +180,41 @@ impl Natural {
     }
 
     /// The limbs, little-endian.
-    pub(crate) fn limbs(&self) -> &[u64] {
-        &self.limbs
+    fn limbs(&self) -> &[u64] {
+        match &self.limbs {
+            Limbs::Inline(words) => {
+                let len = if words[1] != 0 {
+                    2
+                } else {
+                    usize::from(words[0] != 0)
+                };
+                &words[..len]
+            }
+            Limbs::Heap(words) => words,
+        }
     }
 
     /// Report whether the value is zero.
     pub(crate) fn is_zero(&self) -> bool {
-        self.limbs.is_empty()
+        matches!(&self.limbs, Limbs::Inline([0, 0]))
     }
 
     /// Report whether the value is one.
     pub(crate) fn is_one(&self) -> bool {
-        self.limbs.as_slice() == [1]
+        matches!(&self.limbs, Limbs::Inline([1, 0]))
     }
 
     /// The number of limbs. Zero has none.
     pub(crate) fn limb_len(&self) -> usize {
-        self.limbs.len()
+        self.limbs().len()
     }
 
     /// The number of bits in the binary expansion. Zero has none.
     pub(crate) fn bit_len(&self) -> u64 {
-        match self.limbs.last() {
+        let limbs = self.limbs();
+        match limbs.last() {
             None => 0,
-            Some(top) => len_u64(self.limbs.len() - 1)
+            Some(top) => len_u64(limbs.len() - 1)
                 .saturating_mul(64)
                 .saturating_add(u64::from(64 - top.leading_zeros())),
         }
@@ -176,6 +222,7 @@ impl Natural {
 
     /// Upper bound on the limb operations of [`Natural::add`] and
     /// [`Natural::checked_sub`].
+    #[cfg(test)]
     pub(crate) fn add_cost(&self, other: &Natural) -> u64 {
         add_len_cost(self.limb_len(), other.limb_len())
     }
@@ -194,15 +241,17 @@ impl Natural {
 
     /// The sum.
     pub(crate) fn add(&self, other: &Natural) -> Natural {
-        let (long, short) = if self.limbs.len() >= other.limbs.len() {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        let mut out = Vec::with_capacity(long.limbs.len().saturating_add(1));
+        if let Some((a, b)) = self.inline_values(other)
+            && let Some(sum) = a.checked_add(b)
+        {
+            return Natural::from_u128(sum);
+        }
+        let (a, b) = (self.limbs(), other.limbs());
+        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+        let mut out = Vec::with_capacity(long.len().saturating_add(1));
         let mut carry = false;
-        for (i, &x) in long.limbs.iter().enumerate() {
-            let (s1, c1) = x.overflowing_add(limb(&short.limbs, i));
+        for (i, &x) in long.iter().enumerate() {
+            let (s1, c1) = x.overflowing_add(limb(short, i));
             let (s2, c2) = s1.overflowing_add(u64::from(carry));
             out.push(s2);
             carry = c1 || c2;
@@ -210,18 +259,22 @@ impl Natural {
         if carry {
             out.push(1);
         }
-        Natural { limbs: out }
+        Natural::from_limbs(out)
     }
 
     /// The difference, or `None` when `other` exceeds `self`.
     pub(crate) fn checked_sub(&self, other: &Natural) -> Option<Natural> {
+        if let Some((a, b)) = self.inline_values(other) {
+            return a.checked_sub(b).map(Natural::from_u128);
+        }
         if self < other {
             return None;
         }
-        let mut out = Vec::with_capacity(self.limbs.len());
+        let (a, b) = (self.limbs(), other.limbs());
+        let mut out = Vec::with_capacity(a.len());
         let mut borrow = false;
-        for (i, &x) in self.limbs.iter().enumerate() {
-            let (d1, b1) = x.overflowing_sub(limb(&other.limbs, i));
+        for (i, &x) in a.iter().enumerate() {
+            let (d1, b1) = x.overflowing_sub(limb(b, i));
             let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
             out.push(d2);
             borrow = b1 || b2;
@@ -229,30 +282,36 @@ impl Natural {
         Some(Natural::from_limbs(out))
     }
 
-    /// The product, by schoolbook multiplication.
+    /// The product, using schoolbook multiplication when it exceeds two limbs.
     pub(crate) fn mul(&self, other: &Natural) -> Natural {
         if self.is_zero() || other.is_zero() {
             return Natural::zero();
         }
-        let total = self.limbs.len().saturating_add(other.limbs.len());
+        if let Some((a, b)) = self.inline_values(other)
+            && let Some(product) = a.checked_mul(b)
+        {
+            return Natural::from_u128(product);
+        }
+        let (a, b) = (self.limbs(), other.limbs());
+        let total = a.len().saturating_add(b.len());
         let mut out = vec![0u64; total];
-        for (i, &a) in self.limbs.iter().enumerate() {
+        for (i, &x) in a.iter().enumerate() {
             let mut carry = 0u64;
-            for (slot, &b) in out.iter_mut().skip(i).zip(&other.limbs) {
-                let t = u128::from(a) * u128::from(b) + u128::from(*slot) + u128::from(carry);
+            for (slot, &y) in out.iter_mut().skip(i).zip(b) {
+                let t = u128::from(x) * u128::from(y) + u128::from(*slot) + u128::from(carry);
                 *slot = t as u64;
                 carry = (t >> 64) as u64;
             }
-            put(&mut out, i.saturating_add(other.limbs.len()), carry);
+            put(&mut out, i.saturating_add(b.len()), carry);
         }
         Natural::from_limbs(out)
     }
 
     /// The quotient and remainder, or `None` when `divisor` is zero.
     ///
-    /// The remainder is strictly less than the divisor. A divisor of two
-    /// or more limbs uses Knuth's algorithm D in base 2^64 with `u128`
-    /// intermediates.
+    /// The remainder is strictly less than the divisor. A dividend of
+    /// more than two limbs with a divisor of at least two limbs uses
+    /// Knuth's algorithm D in base 2^64.
     pub(crate) fn div_rem(&self, divisor: &Natural) -> Option<(Natural, Natural)> {
         self.div_rem_inner(divisor, true)
     }
@@ -266,14 +325,19 @@ impl Natural {
         if divisor.is_zero() {
             return None;
         }
+        if let Some((a, b)) = self.inline_values(divisor) {
+            let quotient = if want_quotient { a / b } else { 0 };
+            return Some((Natural::from_u128(quotient), Natural::from_u128(a % b)));
+        }
         if self < divisor {
             return Some((Natural::zero(), self.clone()));
         }
-        if let [d] = divisor.limbs.as_slice() {
-            let (q, r) = short_div(&self.limbs, *d, want_quotient);
+        let (a, b) = (self.limbs(), divisor.limbs());
+        if let [d] = b {
+            let (q, r) = short_div(a, *d, want_quotient);
             return Some((Natural::from_limbs(q), Natural::from_u64(r)));
         }
-        let (q, r) = knuth_d(&self.limbs, &divisor.limbs, want_quotient);
+        let (q, r) = knuth_d(a, b, want_quotient);
         Some((Natural::from_limbs(q), Natural::from_limbs(r)))
     }
 
@@ -284,7 +348,7 @@ impl Natural {
         }
         let m128 = u128::from(m);
         let mut r = 0u128;
-        for &x in self.limbs.iter().rev() {
+        for &x in self.limbs().iter().rev() {
             r = ((r << 64) | u128::from(x)) % m128;
         }
         Some(r as u64)
@@ -324,7 +388,7 @@ impl Natural {
                 }
             }
         }
-        let Some(&b0) = b.limbs.first() else {
+        let Some(&b0) = b.limbs().first() else {
             return Ok(a);
         };
         charge(gcd_tail_cost(a.limb_len()))?;
@@ -347,10 +411,13 @@ impl PartialOrd for Natural {
 
 impl Ord for Natural {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.limbs
-            .len()
-            .cmp(&other.limbs.len())
-            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+        if let Some((a, b)) = self.inline_values(other) {
+            return a.cmp(&b);
+        }
+        let (a, b) = (self.limbs(), other.limbs());
+        a.len()
+            .cmp(&b.len())
+            .then_with(|| a.iter().rev().cmp(b.iter().rev()))
     }
 }
 
@@ -377,11 +444,12 @@ fn gcd_word(a: &Natural, b0: u64) -> Natural {
 fn top_bits(n: &Natural, shift: u64) -> u64 {
     let k = usize::try_from(shift / 64).unwrap_or(usize::MAX);
     let r = (shift % 64) as u32;
-    let lo = limb(&n.limbs, k) >> r;
+    let limbs = n.limbs();
+    let lo = limb(limbs, k) >> r;
     if r == 0 {
         lo
     } else {
-        lo | (limb(&n.limbs, k.saturating_add(1)) << (64 - r))
+        lo | (limb(limbs, k.saturating_add(1)) << (64 - r))
     }
 }
 
@@ -418,13 +486,14 @@ fn linear_combination(x: &Natural, y: &Natural, cx: i64, cy: i64) -> Option<Natu
         u128::from(u64::try_from(pc).ok()?),
         u128::from(u64::try_from(nc).ok()?),
     );
-    let len = x.limbs.len().max(y.limbs.len()).saturating_add(2);
+    let (p, n) = (p.limbs(), n.limbs());
+    let len = p.len().max(n.len()).saturating_add(2);
     let mut out = Vec::with_capacity(len);
     let (mut c1, mut c2) = (0u128, 0u128);
     let mut borrow = false;
     for i in 0..len {
-        let t1 = pc * u128::from(limb(&p.limbs, i)) + c1;
-        let t2 = nc * u128::from(limb(&n.limbs, i)) + c2;
+        let t1 = pc * u128::from(limb(p, i)) + c1;
+        let t2 = nc * u128::from(limb(n, i)) + c2;
         (c1, c2) = (t1 >> 64, t2 >> 64);
         let (d1, b1) = (t1 as u64).overflowing_sub(t2 as u64);
         let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
@@ -635,11 +704,13 @@ impl Integer {
     }
 
     /// Build from an unsigned word.
+    #[cfg(test)]
     pub(crate) fn from_u64(x: u64) -> Self {
         Integer::from_natural(Natural::from_u64(x))
     }
 
     /// Build from a signed word.
+    #[cfg(test)]
     pub(crate) fn from_i64(x: i64) -> Self {
         Integer::from_sign_magnitude(x < 0, Natural::from_u64(x.unsigned_abs()))
     }
@@ -664,6 +735,7 @@ impl Integer {
     ///
     /// The result is `None` for non-canonical bytes and for a negative
     /// zero.
+    #[cfg(test)]
     pub(crate) fn from_sign_le_bytes(negative: bool, bytes: &[u8]) -> Option<Self> {
         let magnitude = Natural::from_le_bytes(bytes)?;
         if negative && magnitude.is_zero() {
@@ -717,6 +789,7 @@ impl Integer {
     }
 
     /// Upper bound on the limb operations of [`Integer::divide_exact`].
+    #[cfg(test)]
     pub(crate) fn divide_exact_cost(&self, divisor: &Integer) -> u64 {
         div_len_cost(self.limb_len(), divisor.limb_len())
     }
@@ -763,6 +836,7 @@ impl Integer {
 
     /// The quotient, or `None` when `divisor` is zero or does not divide
     /// `self`.
+    #[cfg(test)]
     pub(crate) fn divide_exact(&self, divisor: &Integer) -> Option<Integer> {
         let (q, r) = self.magnitude.div_rem(&divisor.magnitude)?;
         if !r.is_zero() {
@@ -976,6 +1050,7 @@ impl Rational {
     }
 
     /// The bit length of the numerator and denominator together.
+    #[cfg(test)]
     pub(crate) fn bit_len(&self) -> u64 {
         self.numerator
             .bit_len()
@@ -991,6 +1066,7 @@ impl Rational {
     }
 
     /// The reciprocal, or `None` for zero.
+    #[cfg(test)]
     pub(crate) fn inverse(&self) -> Option<Rational> {
         if self.is_zero() {
             return None;
@@ -1221,6 +1297,24 @@ mod tests {
     fn to_i128(x: &Integer) -> Option<i128> {
         let m = i128::try_from(to_u128(x.magnitude())?).ok()?;
         Some(if x.is_negative() { -m } else { m })
+    }
+
+    #[test]
+    fn arithmetic_crosses_the_inline_limb_boundary() {
+        let one = Natural::one();
+        let max_inline = Natural::from_u128(u128::MAX);
+        let wide = max_inline.add(&one);
+        for (value, bytes) in [(&max_inline, 16), (&wide, 17)] {
+            let encoded = value.to_le_bytes();
+            assert_eq!(encoded.len(), bytes);
+            assert_eq!(Natural::from_le_bytes(&encoded).as_ref(), Some(value));
+        }
+        assert_eq!(wide.limbs(), [0, 0, 1]);
+        assert_eq!(wide.checked_sub(&one), Some(max_inline));
+
+        let base = Natural::from_u128(1u128 << u64::BITS);
+        assert_eq!(base.mul(&base), wide);
+        assert_eq!(wide.div_rem(&base), Some((base.clone(), Natural::zero())));
     }
 
     proptest! {

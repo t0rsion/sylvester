@@ -1,34 +1,36 @@
 from collections.abc import Iterator, Sequence
 from fractions import Fraction
-from typing import Literal, overload
+from typing import Literal, TypeAlias, overload
 
 __version__: str
 
-Coefficient = int | Fraction
-CoefficientInput = Coefficient | tuple[int, int]
-TermInput = tuple[CoefficientInput, Sequence[int]]
-Backend = Literal["f4", "classic"]
-Stop = Literal["unchanged", "contains_input"]
+_Coefficient: TypeAlias = int | Fraction
+_CoefficientInput: TypeAlias = _Coefficient | tuple[int, int]
+_TermInput: TypeAlias = tuple[_CoefficientInput, Sequence[int]]
+_Backend: TypeAlias = Literal["f4", "classic"]
+_Stop: TypeAlias = Literal["unchanged", "contains_input"]
 
 class SylvesterError(Exception): ...
 class RingError(SylvesterError, ValueError): ...
 class ParseError(SylvesterError, ValueError): ...
 
 class BasisError(SylvesterError, ValueError):
-    """A list the checked constructor rejected.
+    """Basis validation or an ideal inclusion failed.
 
-    Every instance carries all three attributes. `index` names the one
-    element that failed a shape check, and `left` and `right` name the
-    index pair whose S-polynomial did not reduce to zero. The attributes
-    the failure does not name are None.
+    `index` identifies the input generator or basis element that failed
+    the check. `left` and `right` identify a failing critical pair.
+    Unused attributes are None.
     """
 
     index: int | None
     left: int | None
     right: int | None
 
+class RecordError(SylvesterError, ValueError):
+    """The record is malformed or lacks the required domain or certificate."""
+
 class CertificateInvalid(SylvesterError, ValueError):
-    """The verifier rejected certificate bytes.
+    """The verifier rejected the certificate or it differs from the saved record.
 
     Over Q, `Ideal.certify_basis` raises it when the verifier rejects the
     certificate written for the candidate on a finding that refutes it: the
@@ -41,11 +43,10 @@ class Timeout(BudgetExhausted): ...
 class MemoryLimitExceeded(BudgetExhausted): ...
 
 class LimitExceeded(SylvesterError, RuntimeError):
-    """The computation reached a limit of this release.
+    """The computation reached a structural limit.
 
-    `Timeout` and `MemoryLimitExceeded` report exhaustion. This class
-    reports a limit: an exponent or degree width, a full monomial table, an
-    exhausted prime sequence, or a verifier cap. `limit` carries the bound
+    The limit applies to a degree, exponent, index, monomial table,
+    prime sequence, point grid, or certificate. `limit` carries the bound
     where the limit names one. A certificate cap stop also sets `cap`, the
     name of the cap. The writer and the verifier both raise such a stop, so
     `cap` does not say which one stopped. Both are None when the limit does
@@ -91,37 +92,36 @@ class PolynomialRing:
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> Polynomial: ...
-    def polynomial(self, terms: Sequence[TermInput]) -> Polynomial: ...
+    def polynomial(self, terms: Sequence[_TermInput]) -> Polynomial: ...
     def ideal(self, generators: Sequence[Polynomial]) -> Ideal: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
 class Polynomial:
-    def terms(self) -> list[tuple[Coefficient, list[int]]]: ...
+    def terms(self) -> list[tuple[_Coefficient, list[int]]]: ...
     def degree(self) -> int | None: ...
     def is_zero(self) -> bool: ...
     @property
     def ring(self) -> PolynomialRing: ...
-    def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
     def add(
         self,
-        other: Polynomial | CoefficientInput,
+        other: Polynomial | _CoefficientInput,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> Polynomial: ...
     def sub(
         self,
-        other: Polynomial | CoefficientInput,
+        other: Polynomial | _CoefficientInput,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> Polynomial: ...
     def mul(
         self,
-        other: Polynomial | CoefficientInput,
+        other: Polynomial | _CoefficientInput,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
@@ -139,12 +139,12 @@ class Polynomial:
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> Polynomial: ...
-    def __add__(self, other: Polynomial | CoefficientInput) -> Polynomial: ...
-    def __radd__(self, other: CoefficientInput) -> Polynomial: ...
-    def __sub__(self, other: Polynomial | CoefficientInput) -> Polynomial: ...
-    def __rsub__(self, other: CoefficientInput) -> Polynomial: ...
-    def __mul__(self, other: Polynomial | CoefficientInput) -> Polynomial: ...
-    def __rmul__(self, other: CoefficientInput) -> Polynomial: ...
+    def __add__(self, other: Polynomial | _CoefficientInput) -> Polynomial: ...
+    def __radd__(self, other: _CoefficientInput) -> Polynomial: ...
+    def __sub__(self, other: Polynomial | _CoefficientInput) -> Polynomial: ...
+    def __rsub__(self, other: _CoefficientInput) -> Polynomial: ...
+    def __mul__(self, other: Polynomial | _CoefficientInput) -> Polynomial: ...
+    def __rmul__(self, other: _CoefficientInput) -> Polynomial: ...
     def __neg__(self) -> Polynomial: ...
     def __pow__(self, exponent: int, modulo: object = None) -> Polynomial: ...
 
@@ -157,31 +157,31 @@ class Ideal:
     def groebner_basis(
         self,
         *,
-        backend: Backend | None = None,
+        backend: _Backend | None = None,
         timeout: float | None = None,
         memory_limit: int | None = None,
         threads: int | None = None,
-        stop: Stop | None = None,
+        stop: _Stop | None = None,
         extra_primes: int | None = None,
     ) -> GroebnerBasis: ...
     def groebner_basis_with_report(
         self,
         *,
-        backend: Backend | None = None,
+        backend: _Backend | None = None,
         timeout: float | None = None,
         memory_limit: int | None = None,
         threads: int | None = None,
-        stop: Stop | None = None,
+        stop: _Stop | None = None,
         extra_primes: int | None = None,
     ) -> tuple[GroebnerBasis, ComputeReport]: ...
     def groebner_basis_certified(
         self,
         *,
-        backend: Backend | None = None,
+        backend: _Backend | None = None,
         timeout: float | None = None,
         memory_limit: int | None = None,
         threads: int | None = None,
-        stop: Stop | None = None,
+        stop: _Stop | None = None,
         extra_primes: int | None = None,
     ) -> CertifiedGroebnerBasis | CertifiedRationalBasis:
         """Compute and certify the reduced basis.
@@ -197,11 +197,11 @@ class Ideal:
         self,
         basis: GroebnerBasis,
         *,
-        backend: Backend | None = None,
+        backend: _Backend | None = None,
         timeout: float | None = None,
         memory_limit: int | None = None,
         threads: int | None = None,
-        stop: Stop | None = None,
+        stop: _Stop | None = None,
         extra_primes: int | None = None,
     ) -> CertifiedRationalBasis:
         """Certify that a rational candidate is the reduced basis.
@@ -227,7 +227,7 @@ class Ideal:
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
-    ) -> RationalEqualityCheck: ...
+    ) -> EqualityCheck: ...
 
 class GroebnerBasis:
     """A reduced Gröbner basis under grevlex.
@@ -351,11 +351,10 @@ class HilbertSeries:
     def dimension(self) -> int | None: ...
     def multiplicity(self) -> int | None: ...
     def coefficient(self, degree: int) -> int: ...
-    def __str__(self) -> str: ...
 
 class ComputeReport:
     @property
-    def backend(self) -> Backend: ...
+    def backend(self) -> _Backend: ...
     @property
     def counters(self) -> dict[str, int] | None: ...
     @property
@@ -392,7 +391,7 @@ class FiniteQuotient:
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
-    ) -> list[Coefficient]: ...
+    ) -> list[_Coefficient]: ...
     def add(
         self,
         left: Polynomial,
@@ -438,6 +437,13 @@ class FiniteQuotient:
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> UnivariatePolynomial: ...
+    def parametrize(
+        self,
+        parameter: Polynomial,
+        *,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+    ) -> Parametrization | None: ...
 
 class MultiplicationMatrix:
     @property
@@ -445,29 +451,34 @@ class MultiplicationMatrix:
     @property
     def dimension(self) -> int: ...
     @property
-    def entries(self) -> list[list[Coefficient]]: ...
+    def entries(self) -> list[list[_Coefficient]]: ...
     @property
-    def flat_entries(self) -> list[Coefficient]: ...
+    def flat_entries(self) -> list[_Coefficient]: ...
     def entry(self, row: int, column: int) -> int | Fraction | None: ...
 
 class UnivariatePolynomial:
     @property
     def ring(self) -> PolynomialRing: ...
     @property
-    def coefficients(self) -> list[Coefficient]: ...
+    def coefficients(self) -> list[_Coefficient]: ...
     def coefficient(self, degree: int) -> int | Fraction | None: ...
     @property
     def degree(self) -> int | None: ...
     @property
     def is_zero(self) -> bool: ...
-    def __str__(self) -> str: ...
+
+class Parametrization:
+    @property
+    def minimal_polynomial(self) -> UnivariatePolynomial: ...
+    @property
+    def variable_polynomials(self) -> list[UnivariatePolynomial]: ...
 
 class ResultEnvelope:
     @staticmethod
     def from_prime(
         ideal: Ideal,
         basis: GroebnerBasis,
-        certificate: bytes | None = None,
+        certificate: Sequence[int] | None = None,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
@@ -490,7 +501,7 @@ class ResultEnvelope:
     ) -> ResultEnvelope: ...
     @staticmethod
     def from_checked_rational(
-        checked: RationalEqualityCheck,
+        checked: EqualityCheck,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
@@ -503,15 +514,38 @@ class ResultEnvelope:
         timeout: float | None = None,
         memory_limit: int | None = None,
     ) -> ResultEnvelope: ...
+    def lean_receipt(
+        self,
+        *,
+        namespace: str = "Receipt",
+        claim: Literal["ideal", "points"] = "ideal",
+        reduce: str | Sequence[str] | None = None,
+        max_points: int | None = None,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+    ) -> str: ...
+    def points(
+        self,
+        *,
+        max_points: int = 4096,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+    ) -> list[list[int]]: ...
+    def check_prime(
+        self,
+        *,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
+    ) -> EqualityCheck: ...
     def check_rational(
         self,
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
-    ) -> RationalEqualityCheck: ...
+    ) -> EqualityCheck: ...
     @staticmethod
     def from_json(
-        data: bytes,
+        data: Sequence[int],
         *,
         timeout: float | None = None,
         memory_limit: int | None = None,
@@ -535,6 +569,7 @@ class ResultEnvelope:
         self,
         *,
         timeout: float | None = None,
+        memory_limit: int | None = None,
         max_bytes: int | None = None,
         max_work_units: int | None = None,
         max_intermediate_bytes: int | None = None,
@@ -544,13 +579,14 @@ class ResultEnvelope:
         self,
         *,
         timeout: float | None = None,
+        memory_limit: int | None = None,
         max_bytes: int | None = None,
         max_work_units: int | None = None,
         max_intermediate_bytes: int | None = None,
         max_live_bytes: int | None = None,
     ) -> VerifiedRationalBasis: ...
 
-class RationalEqualityCheck:
+class EqualityCheck:
     @property
     def input(self) -> Ideal: ...
     @property
@@ -568,10 +604,10 @@ class VerifiedGroebnerBasis:
     @property
     def input(self) -> list[Polynomial]: ...
     @property
-    def basis(self) -> list[Polynomial]: ...
+    def basis(self) -> GroebnerBasis: ...
 
 def verify(
-    data: bytes,
+    data: Sequence[int],
     *,
     timeout: float | None = None,
     max_bytes: int | None = None,
@@ -583,8 +619,8 @@ def verify(
 class VerifiedRationalBasis:
     """A rational basis the isolated verifier accepted.
 
-    The certificate carries no variable names, so the polynomials print
-    under the synthetic names x1 .. xn.
+    A matched record supplies the variable names. Standalone verification
+    uses x1 .. xn because a certificate carries only positions.
     """
 
     @property
@@ -596,10 +632,10 @@ class VerifiedRationalBasis:
     @property
     def input(self) -> list[Polynomial]: ...
     @property
-    def basis(self) -> list[Polynomial]: ...
+    def basis(self) -> GroebnerBasis: ...
 
 def verify_rational(
-    data: bytes,
+    data: Sequence[int],
     *,
     timeout: float | None = None,
     max_bytes: int | None = None,

@@ -1,13 +1,14 @@
 //! Division by a Gröbner basis, and the check that a list is one.
 //!
-//! One algorithm serves every caller: [`GroebnerBasis::normal_form`],
-//! [`GroebnerBasis::contains`], and the checked constructor
-//! `GroebnerBasis::from_polynomials`. It is generic over the domain, so
-//! `F_p` and `Q` run the same code. The verifiers keep their own division
-//! and call nothing here, which `tests/isolation.rs` holds.
+//! [`GroebnerBasis::normal_form`] and [`GroebnerBasis::contains`] use
+//! ordered division. The basis check can prove zero S-polynomial
+//! remainders over `Q` by integer reduction. The independent verifiers
+//! keep their own division.
 //!
 //! [`GroebnerBasis::normal_form`]: crate::GroebnerBasis::normal_form
 //! [`GroebnerBasis::contains`]: crate::GroebnerBasis::contains
+
+mod rational;
 
 use std::fmt;
 use std::mem::size_of;
@@ -17,7 +18,7 @@ use crate::ideal::GroebnerBasis;
 use crate::poly::{
     ExponentOverflow, Monomial, Polynomial, Term, divide_coefficients, heap_exps_bytes,
 };
-use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField};
+use crate::ring::{Domain, DomainOps, PolynomialRing, PrimeField, Rationals};
 
 /// Why division does not return a result.
 ///
@@ -117,7 +118,7 @@ impl<D: Domain> GroebnerBasis<D> {
             return Err(NormalFormError::RingMismatch);
         }
         let limits = ComputeLimits::of_budget(&budget);
-        divide_with_limits(self, f, &limits).map_err(NormalFormError::from)
+        divide_with_limits(self, f, &limits, f.retained_bytes()).map_err(NormalFormError::from)
     }
 }
 
@@ -159,9 +160,8 @@ pub enum BasisError {
     /// The S-polynomial of the pair does not reduce to zero, so the list
     /// is not a Gröbner basis.
     ///
-    /// The pair is the first one in ascending order over the caller's own
-    /// indices, so the report is a function of the list and not of the
-    /// order the check walks.
+    /// Among pairs left by the product and strict chain criteria, the
+    /// checker reports the first failure in ascending index order.
     NotGroebner {
         /// The smaller position of the pair.
         left: usize,
@@ -295,376 +295,231 @@ pub(crate) fn normal_form<D: Domain>(
     f: &Polynomial<D>,
     limits: &ComputeLimits,
 ) -> Result<Polynomial<D>, DivisionStop> {
-    normal_form_with_extra(basis, f, limits, 0)
+    remainder_with_limits(basis, f, limits, f.retained_bytes())
 }
 
-struct NormalFormState<'a, D: Domain> {
-    basis: &'a [Polynomial<D>],
-    ring: &'a PolynomialRing<D>,
-    limits: &'a ComputeLimits,
-    extra_bytes: usize,
-    input_bytes: usize,
-    ops: &'a D::Ops,
-}
-
-fn normal_form_with_extra<D: Domain>(
+/// The caller accounts for the dividend in `held` or the enclosing budget.
+pub(crate) fn remainder_with_limits<D: Domain>(
     basis: &[Polynomial<D>],
     f: &Polynomial<D>,
     limits: &ComputeLimits,
-    extra_bytes: usize,
-) -> Result<Polynomial<D>, DivisionStop> {
-    let ring = f.ring();
-    let state = NormalFormState {
-        basis,
-        ring,
-        limits,
-        extra_bytes,
-        input_bytes: f.retained_bytes(),
-        ops: ring.ops(),
-    };
-    let mut working = normal_form_working(&state, f)?;
-    // The remainder grows by the largest term left, so it is built
-    // descending and turned around once.
-    let mut remainder: Vec<Term<D>> = Vec::new();
-    while working.lt().is_some() {
-        normal_form_step(&state, &mut working, &mut remainder)?;
-    }
-    finish_normal_form(&state, working, remainder)
-}
-
-fn normal_form_working<D: Domain>(
-    state: &NormalFormState<'_, D>,
-    f: &Polynomial<D>,
-) -> Result<Polynomial<D>, DivisionStop> {
-    check(
-        state.limits,
-        state.extra_bytes.saturating_add(state.input_bytes),
-    )?;
-    check(
-        state.limits,
-        state
-            .extra_bytes
-            .saturating_add(state.input_bytes.saturating_add(state.input_bytes)),
-    )?;
-    let working = f.clone();
-    check(
-        state.limits,
-        state
-            .extra_bytes
-            .saturating_add(state.input_bytes)
-            .saturating_add(working.retained_bytes()),
-    )?;
-    Ok(working)
-}
-
-fn normal_form_held<D: Domain>(
-    state: &NormalFormState<'_, D>,
-    working: &Polynomial<D>,
-    remainder: &Vec<Term<D>>,
-) -> usize {
-    state
-        .extra_bytes
-        .saturating_add(state.input_bytes)
-        .saturating_add(working.retained_bytes())
-        .saturating_add(retained_terms_bytes(
-            remainder,
-            remainder.capacity(),
-            working.ring().nvars(),
-            state.ops,
-        ))
-}
-
-fn normal_form_step<D: Domain>(
-    state: &NormalFormState<'_, D>,
-    working: &mut Polynomial<D>,
-    remainder: &mut Vec<Term<D>>,
-) -> Result<(), DivisionStop> {
-    let held = normal_form_held(state, working, remainder);
-    check(state.limits, held)?;
-    let lead = working
-        .lt()
-        .expect("the loop condition found a leading term");
-    match find_reducer(state.basis, lead, state.limits)? {
-        Some(reducer) => {
-            let lead_bytes = term_bytes(lead, state.ops, working.ring().nvars());
-            check(state.limits, held.saturating_add(lead_bytes))?;
-            let lead = lead.clone();
-            reduce_normal_form(
-                state,
-                working,
-                lead,
-                reducer,
-                held.saturating_add(lead_bytes),
-            )
-        }
-        None => move_to_remainder(working, remainder, held, state.limits),
-    }
-}
-
-fn reduce_normal_form<D: Domain>(
-    state: &NormalFormState<'_, D>,
-    working: &mut Polynomial<D>,
-    lead: Term<D>,
-    reducer: Reducer<'_, D>,
     held: usize,
-) -> Result<(), DivisionStop> {
-    let ring = working.ring();
-    let lead_bytes = term_bytes(&lead, state.ops, ring.nvars());
-    let multiple_bytes = monomial_bytes(ring.nvars());
-    check(state.limits, held.saturating_add(multiple_bytes))?;
-    let multiple = lead
-        .mono
-        .quotient(&reducer.leading.mono)
-        // divides() implies a quotient exists.
-        .expect("divides() implies quotient()");
-    let scale_bound =
-        coefficient_division_bound::<D>(state.ops, &lead.coeff, &reducer.leading.coeff);
-    check(
-        state.limits,
-        held.saturating_add(lead_bytes)
-            .saturating_add(multiple_bytes)
-            .saturating_add(scale_bound),
-    )?;
-    let scale = divide_coefficients::<D>(state.ops, &lead.coeff, &reducer.leading.coeff);
-    let scale_bytes = state.ops.heap_bytes(&scale);
-    check(
-        state.limits,
-        held.saturating_add(lead_bytes)
-            .saturating_add(multiple_bytes)
-            .saturating_add(scale_bytes),
-    )?;
-    // The replacement is built while the working value is still live.
-    check(
-        state.limits,
-        held.saturating_add(lead_bytes)
-            .saturating_add(multiple_bytes)
-            .saturating_add(scale_bytes)
-            .saturating_add(working.sub_scaled_bytes(reducer.polynomial, &scale, state.ops)),
-    )?;
-    *working = working.sub_scaled_checked(reducer.polynomial, &scale, &multiple, state.ops)?;
-    Ok(())
-}
-
-fn finish_normal_form<D: Domain>(
-    state: &NormalFormState<'_, D>,
-    working: Polynomial<D>,
-    mut remainder: Vec<Term<D>>,
 ) -> Result<Polynomial<D>, DivisionStop> {
-    check(state.limits, normal_form_held(state, &working, &remainder))?;
-    drop(working);
-    let held = state
-        .extra_bytes
-        .saturating_add(state.input_bytes)
-        .saturating_add(retained_terms_bytes(
-            &remainder,
-            remainder.capacity(),
-            state.ring.nvars(),
-            state.ops,
-        ));
-    check(state.limits, held)?;
-    remainder.reverse();
-    check(state.limits, held)?;
-    Ok(Polynomial::from_sorted_terms(state.ring.clone(), remainder))
+    divide(basis, f, limits, held, false).map(|result| result.remainder)
 }
 
-/// Divide `f` by `basis` under absolute limits and retain the quotients.
-///
-/// The helper returns the same identity as [`GroebnerBasis::divide`]. Its
-/// absolute limits let one caller cover a sequence of divisions with one
-/// deadline and cancellation flag.
+/// The caller accounts for the dividend in `held` or the enclosing budget.
 pub(crate) fn divide_with_limits<D: Domain>(
     basis: &[Polynomial<D>],
     f: &Polynomial<D>,
     limits: &ComputeLimits,
+    held: usize,
 ) -> Result<DivisionResult<D>, DivisionStop> {
-    let ring = f.ring();
-    let mut state = DivideState {
-        basis,
-        ring,
-        limits,
-        ops: ring.ops(),
-        input_bytes: f.retained_bytes(),
-        quotient_slots: size_of::<Polynomial<D>>().saturating_mul(basis.len()),
-    };
-    let mut parts = initialize_division(&mut state, f)?;
-    divide_steps(
-        &state,
-        &mut parts.working,
-        &mut parts.quotients,
-        &mut parts.remainder,
-    )?;
-    finish_division(&state, parts.quotients, parts.working, &mut parts.remainder)
+    divide(basis, f, limits, held, true)
 }
 
-struct DivideState<'a, D: Domain> {
-    basis: &'a [Polynomial<D>],
-    ring: &'a PolynomialRing<D>,
-    limits: &'a ComputeLimits,
-    ops: &'a D::Ops,
-    input_bytes: usize,
-    quotient_slots: usize,
-}
-
-struct DivisionParts<D: Domain> {
-    quotients: Vec<Polynomial<D>>,
+/// The leading monomial strictly decreases at each step. For a fixed
+/// divisor its quotient monomials therefore also strictly decrease.
+/// Append in that order and reverse once when constructing each polynomial.
+struct Division<'a, D: Domain> {
     working: Polynomial<D>,
     remainder: Vec<Term<D>>,
+    quotients: Vec<Vec<Term<D>>>,
+    limits: &'a ComputeLimits,
+    /// Input, other retained data, and output storage. The working
+    /// polynomial and the current subtraction are charged separately.
+    stored: usize,
+    // Popping a term releases its coefficient and spilled exponents.
+    // The term buffer keeps its capacity until the next replacement.
+    working_bytes: usize,
 }
 
-fn initialize_division<D: Domain>(
-    state: &mut DivideState<'_, D>,
+fn divide<D: Domain>(
+    basis: &[Polynomial<D>],
     f: &Polynomial<D>,
-) -> Result<DivisionParts<D>, DivisionStop> {
-    check(state.limits, state.input_bytes)?;
-    check(
-        state.limits,
-        state.input_bytes.saturating_add(state.quotient_slots),
-    )?;
-    let quotients = empty_quotients(state.basis.len(), f, state.limits)?;
-    let quotient_slots = size_of::<Polynomial<D>>().saturating_mul(quotients.capacity());
-    state.quotient_slots = quotient_slots;
-    check(
-        state.limits,
-        state.input_bytes.saturating_add(quotient_slots),
-    )?;
-    check(
-        state.limits,
-        state
-            .input_bytes
-            .saturating_add(quotient_slots)
-            .saturating_add(state.input_bytes),
-    )?;
+    limits: &ComputeLimits,
+    held: usize,
+    collect: bool,
+) -> Result<DivisionResult<D>, DivisionStop> {
+    let count = if collect { basis.len() } else { 0 };
+    let mut quotients = Vec::new();
+    let before_clone = held.saturating_add(f.retained_bytes());
+    let slots = reserve_exact(&mut quotients, count, before_clone, limits)?;
+    let stored = held.saturating_add(slots);
+    quotients.resize_with(count, Vec::new);
     let working = f.clone();
-    check(
-        state.limits,
-        state
-            .input_bytes
-            .saturating_add(quotient_slots)
-            .saturating_add(working.retained_bytes()),
-    )?;
-    Ok(DivisionParts {
-        quotients,
+    let mut division = Division {
+        working_bytes: if limits.memory.is_some() {
+            working.retained_bytes()
+        } else {
+            0
+        },
         working,
         remainder: Vec::new(),
-    })
-}
-
-fn finish_division<D: Domain>(
-    state: &DivideState<'_, D>,
-    quotients: Vec<Polynomial<D>>,
-    working: Polynomial<D>,
-    remainder: &mut Vec<Term<D>>,
-) -> Result<DivisionResult<D>, DivisionStop> {
-    reverse_remainder(remainder, state.limits)?;
-    check(
-        state.limits,
-        live_bytes(
-            state.input_bytes,
-            state.quotient_slots,
-            &quotients,
-            &working,
-            remainder,
-            state.ops,
-        ),
-    )?;
-    drop(working);
-    check(
-        state.limits,
-        state
-            .input_bytes
-            .saturating_add(state.quotient_slots)
-            .saturating_add(quotients.iter().fold(0usize, |bytes, quotient| {
-                bytes.saturating_add(quotient.retained_bytes())
-            }))
-            .saturating_add(retained_terms_bytes(
-                remainder,
-                remainder.capacity(),
-                state.ring.nvars(),
-                state.ops,
-            )),
-    )?;
-    Ok(DivisionResult {
         quotients,
-        remainder: Polynomial::from_sorted_terms(state.ring.clone(), std::mem::take(remainder)),
-    })
-}
-
-fn divide_steps<D: Domain>(
-    state: &DivideState<'_, D>,
-    working: &mut Polynomial<D>,
-    quotients: &mut [Polynomial<D>],
-    remainder: &mut Vec<Term<D>>,
-) -> Result<(), DivisionStop> {
-    while working.lt().is_some() {
-        divide_step(state, working, quotients, remainder)?;
+        limits,
+        stored,
+    };
+    while let Some(lead) = division.working.lt() {
+        let held = division.held();
+        check(limits, held)?;
+        match find_reducer(basis, lead, limits)? {
+            Some(reducer) => division.reduce(reducer, held)?,
+            None => {
+                let term = division.take_lead();
+                division.append(None, term, held)?;
+            }
+        }
     }
-    Ok(())
+    division.finish(f.ring())
 }
 
-fn divide_step<D: Domain>(
-    state: &DivideState<'_, D>,
-    working: &mut Polynomial<D>,
-    quotients: &mut [Polynomial<D>],
-    remainder: &mut Vec<Term<D>>,
-) -> Result<(), DivisionStop> {
-    let held = live_bytes(
-        state.input_bytes,
-        state.quotient_slots,
-        quotients,
-        working,
-        remainder,
-        state.ops,
-    );
-    check(state.limits, held)?;
-    let lead = working
-        .lt()
-        .expect("the loop condition found a leading term");
-    let reducer = find_reducer(state.basis, lead, state.limits)?;
-    if let Some(reducer) = reducer {
-        let lead_bytes = term_bytes(lead, state.ops, working.ring().nvars());
-        check(state.limits, held.saturating_add(lead_bytes))?;
-        let lead = lead.clone();
-        reduce_with_quotient(
-            state,
-            working,
+impl<D: Domain> Division<'_, D> {
+    fn finish(self, ring: &PolynomialRing<D>) -> Result<DivisionResult<D>, DivisionStop> {
+        check(self.limits, self.held())?;
+        drop(self.working);
+        let count = self.quotients.len();
+        let mut quotients = Vec::new();
+        reserve_exact(&mut quotients, count, self.stored, self.limits)?;
+        for terms in self.quotients {
+            quotients.push(finish_terms(terms, ring, self.limits)?);
+        }
+        let remainder = finish_terms(self.remainder, ring, self.limits)?;
+        Ok(DivisionResult {
             quotients,
-            reducer,
-            &lead,
-            held.saturating_add(lead_bytes),
-        )?;
-    } else {
-        move_to_remainder(working, remainder, held, state.limits)?;
+            remainder,
+        })
     }
-    Ok(())
+
+    fn held(&self) -> usize {
+        self.stored.saturating_add(self.working_bytes)
+    }
+
+    fn take_lead(&mut self) -> Term<D> {
+        let term = self.working.pop_lt().expect("the lead exists");
+        if self.limits.memory.is_some() {
+            let ring = self.working.ring();
+            let released =
+                heap_exps_bytes(ring.nvars()).saturating_add(ring.ops().heap_bytes(&term.coeff));
+            self.working_bytes = self.working_bytes.saturating_sub(released);
+        }
+        term
+    }
+
+    fn append(
+        &mut self,
+        index: Option<usize>,
+        term: Term<D>,
+        held: usize,
+    ) -> Result<(), DivisionStop> {
+        let out = match index {
+            Some(i) => &mut self.quotients[i],
+            None => &mut self.remainder,
+        };
+        if self.limits.memory.is_some() {
+            let ring = self.working.ring();
+            let payload =
+                heap_exps_bytes(ring.nvars()).saturating_add(ring.ops().heap_bytes(&term.coeff));
+            self.stored = self.stored.saturating_add(payload);
+            if out.len() == out.capacity() {
+                let growth = out.len().max(1);
+                let slots = reserve_exact(out, growth, held, self.limits)?;
+                self.stored = self.stored.saturating_add(slots);
+            }
+        }
+        debug_assert!(out.last().is_none_or(|t| t.mono > term.mono));
+        out.push(term);
+        Ok(())
+    }
+
+    fn reduce(&mut self, reducer: Reducer<'_, D>, held: usize) -> Result<(), DivisionStop> {
+        let lead = self
+            .working
+            .lt()
+            .expect("the selected reducer divides the lead");
+        let g = reducer.polynomial;
+        if self.quotients.is_empty() && g.terms.len() == 1 {
+            self.take_lead();
+            return Ok(());
+        }
+        let ops = self.working.ring().ops();
+        let held = held
+            .saturating_add(term_bytes(lead, ops, self.working.ring().nvars()))
+            .saturating_add(ops.heap_bytes(&reducer.leading.coeff));
+        check(self.limits, held)?;
+        let multiple = Term {
+            mono: lead
+                .mono
+                .quotient(&reducer.leading.mono)
+                .expect("the leading monomial divides"),
+            coeff: divide_coefficients::<D>(ops, &lead.coeff, &reducer.leading.coeff),
+        };
+        self.cancel(g, &multiple, held)?;
+        if !self.quotients.is_empty() {
+            let bytes = term_bytes(
+                &multiple,
+                self.working.ring().ops(),
+                self.working.ring().nvars(),
+            );
+            let held = self.held().saturating_add(bytes);
+            check(self.limits, held)?;
+            self.append(Some(reducer.index), multiple, held)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(
+        &mut self,
+        g: &Polynomial<D>,
+        multiple: &Term<D>,
+        held: usize,
+    ) -> Result<(), DivisionStop> {
+        if g.terms.len() == 1 {
+            self.take_lead();
+            return Ok(());
+        }
+        if self.limits.memory.is_some() {
+            let replacement =
+                self.working
+                    .sub_scaled_bytes(g, &multiple.coeff, self.working.ring().ops());
+            check(self.limits, held.saturating_add(replacement))?;
+        }
+        self.working.cancel_lead(g, multiple)?;
+        if self.limits.memory.is_some() {
+            self.working_bytes = self.working.retained_bytes();
+        }
+        Ok(())
+    }
 }
 
-fn empty_quotients<D: Domain>(
-    count: usize,
-    template: &Polynomial<D>,
+fn reserve_exact<T>(
+    out: &mut Vec<T>,
+    additional: usize,
+    held: usize,
     limits: &ComputeLimits,
-) -> Result<Vec<Polynomial<D>>, DivisionStop> {
-    let mut quotients = Vec::with_capacity(count);
-    for index in 0..count {
-        if let Some(stop) = limits.stop_every(index) {
-            return Err(DivisionStop::Run(stop));
-        }
-        quotients.push(template.zero_like());
+) -> Result<usize, DivisionStop> {
+    let capacity = out.capacity();
+    let target = out.len().saturating_add(additional);
+    let bytes = |slots: usize| size_of::<T>().saturating_mul(slots.saturating_sub(capacity));
+    check(limits, held.saturating_add(bytes(target)))?;
+    out.try_reserve_exact(additional)
+        .map_err(|_| DivisionStop::Run(RunError::Compute(ComputeError::MemoryLimitExceeded)))?;
+    let actual = bytes(out.capacity());
+    if actual > bytes(target) {
+        check(limits, held.saturating_add(actual))?;
     }
-    Ok(quotients)
+    Ok(actual)
 }
 
-fn reverse_remainder<D: Domain>(
-    remainder: &mut [Term<D>],
+fn finish_terms<D: Domain>(
+    mut terms: Vec<Term<D>>,
+    ring: &PolynomialRing<D>,
     limits: &ComputeLimits,
-) -> Result<(), DivisionStop> {
-    for index in 0..remainder.len() / 2 {
-        if let Some(stop) = limits.stop_every(index) {
-            return Err(DivisionStop::Run(stop));
-        }
-        let other = remainder.len() - 1 - index;
-        remainder.swap(index, other);
-    }
-    Ok(())
+) -> Result<Polynomial<D>, DivisionStop> {
+    check(limits, 0)?;
+    terms.reverse();
+    check(limits, 0)?;
+    Ok(Polynomial::from_sorted_terms(ring.clone(), terms))
 }
 
 struct Reducer<'a, D: Domain> {
@@ -694,151 +549,13 @@ fn find_reducer<'a, D: Domain>(
     Ok(None)
 }
 
-fn reduce_with_quotient<D: Domain>(
-    state: &DivideState<'_, D>,
-    working: &mut Polynomial<D>,
-    quotients: &mut [Polynomial<D>],
-    reducer: Reducer<'_, D>,
-    lead: &Term<D>,
-    held: usize,
-) -> Result<(), DivisionStop> {
-    let ring = working.ring();
-    let index = reducer.index;
-    let reducer_polynomial = reducer.polynomial;
-    let lead_reducer = reducer.leading;
-    let multiple_bytes = monomial_bytes(ring.nvars());
-    let scale_bound = coefficient_division_bound::<D>(state.ops, &lead.coeff, &lead_reducer.coeff);
-    let qterm_bound = size_of::<Term<D>>()
-        .saturating_add(heap_exps_bytes(ring.nvars()))
-        .saturating_add(scale_bound);
-    let replacement_bound = sub_scaled_bound(working, reducer_polynomial, scale_bound, state.ops);
-    let quotient_capacity_delta = term_capacity_delta_for_vec(&quotients[index].terms, 1);
-    check(
-        state.limits,
-        held.saturating_add(multiple_bytes)
-            .saturating_add(scale_bound)
-            .saturating_add(qterm_bound)
-            .saturating_add(replacement_bound)
-            .saturating_add(quotient_capacity_delta),
-    )?;
-
-    let multiple = lead
-        .mono
-        .quotient(&lead_reducer.mono)
-        .expect("divides() implies quotient()");
-    let scale = divide_coefficients::<D>(state.ops, &lead.coeff, &lead_reducer.coeff);
-    let term = Term {
-        coeff: scale,
-        mono: multiple,
-    };
-    let term_bytes = term_bytes(&term, state.ops, ring.nvars());
-    let scale_bytes = state.ops.heap_bytes(&term.coeff);
-    let replacement_bound = sub_scaled_bound(working, reducer_polynomial, scale_bytes, state.ops);
-    let quotient_update_bytes = quotient_update_bound(&quotients[index], &term, state.ops);
-    check(
-        state.limits,
-        held.saturating_add(term_bytes)
-            .saturating_add(replacement_bound)
-            .saturating_add(quotient_update_bytes),
-    )?;
-    reserve_term_slot(
-        &mut quotients[index].terms,
-        held.saturating_add(term_bytes)
-            .saturating_add(replacement_bound)
-            .saturating_add(quotient_update_bytes),
-        state.limits,
-    )?;
-    *working =
-        working.sub_scaled_checked(reducer_polynomial, &term.coeff, &term.mono, state.ops)?;
-    quotients[index].push_term(term, state.ops);
-    Ok(())
-}
-
-fn move_to_remainder<D: Domain>(
-    working: &mut Polynomial<D>,
-    remainder: &mut Vec<Term<D>>,
-    held: usize,
-    limits: &ComputeLimits,
-) -> Result<(), DivisionStop> {
-    reserve_term_slot(remainder, held, limits)?;
-    let term = working
-        .pop_lt()
-        .expect("the leading term is held by the working polynomial");
-    remainder.push(term);
-    Ok(())
-}
-
-fn live_bytes<D: Domain>(
-    input_bytes: usize,
-    quotient_slots: usize,
-    quotients: &[Polynomial<D>],
-    working: &Polynomial<D>,
-    remainder: &Vec<Term<D>>,
-    ops: &D::Ops,
-) -> usize {
-    let quotient_bytes = quotients.iter().fold(0usize, |bytes, quotient| {
-        bytes.saturating_add(quotient.retained_bytes())
-    });
-    input_bytes
-        .saturating_add(quotient_slots)
-        .saturating_add(quotient_bytes)
-        .saturating_add(working.retained_bytes())
-        .saturating_add(retained_terms_bytes(
-            remainder,
-            remainder.capacity(),
-            working.ring().nvars(),
-            ops,
-        ))
-}
-
-fn sub_scaled_bound<D: Domain>(
-    working: &Polynomial<D>,
-    reducer: &Polynomial<D>,
-    scale_bytes: usize,
-    ops: &D::Ops,
-) -> usize {
-    let per_term = size_of::<Term<D>>() + heap_exps_bytes(working.ring().nvars());
-    let terms = working
-        .terms
-        .len()
-        .saturating_add(reducer.terms.len())
-        .saturating_mul(per_term);
-    let scaled = reducer.terms.iter().fold(0usize, |bytes, term| {
-        bytes
-            .saturating_add(ops.heap_bytes(&term.coeff))
-            .saturating_add(scale_bytes)
-    });
-    terms
-        .saturating_add(working.coefficient_bytes())
-        .saturating_add(scaled)
-        .saturating_add(scaled)
-        .saturating_add(heap_exps_bytes(working.ring().nvars()))
-}
-
-fn quotient_update_bound<D: Domain>(
-    quotient: &Polynomial<D>,
-    term: &Term<D>,
-    ops: &D::Ops,
-) -> usize {
-    let Ok(index) = quotient
-        .terms
-        .binary_search_by(|probe| probe.mono.cmp(&term.mono))
-    else {
-        return 0;
-    };
-    let existing = ops.heap_bytes(&quotient.terms[index].coeff);
-    let incoming = ops.heap_bytes(&term.coeff);
-    existing.saturating_add(incoming).saturating_mul(2)
-}
-
 /// Check that `polynomials` is the reduced Gröbner basis of the ideal it
 /// generates.
 ///
 /// The checks run in one order, so the report is a function of the list:
 /// the ring of every element, then no zero element, then monic, then
-/// strictly descending leading monomials, then interreduced, then every
-/// S-polynomial reduces to zero, except for the pairs
-/// [`pair_needs_reduction`] skips. The last check is the Buchberger
+/// strictly descending leading monomials, then the interreduction and
+/// S-polynomial checks. The last check is the Buchberger
 /// criterion over the whole list, which is what makes the list a Gröbner
 /// basis of its own ideal.
 ///
@@ -846,17 +563,29 @@ fn quotient_update_bound<D: Domain>(
 /// about the ideal a caller meant, only about the list.
 pub(crate) fn check_basis<D: Domain>(
     ring: &PolynomialRing<D>,
-    polynomials: &[Polynomial<D>],
+    polynomials: &Vec<Polynomial<D>>,
     limits: &ComputeLimits,
 ) -> Result<(), BasisError> {
-    let ops = ring.ops();
     stop(limits)?;
-    let basis_bytes = basis_input_bytes(polynomials);
-    check(limits, basis_bytes).map_err(BasisError::from)?;
-    check_elements(ring, polynomials, limits, ops)?;
+    let held = crate::poly::polynomial_bytes(polynomials, polynomials.capacity());
+    check_retained_basis(ring, polynomials, limits, held)
+}
+
+/// The caller accounts for the basis in `held` or the enclosing budget.
+pub(crate) fn check_retained_basis<D: Domain>(
+    ring: &PolynomialRing<D>,
+    polynomials: &[Polynomial<D>],
+    limits: &ComputeLimits,
+    held: usize,
+) -> Result<(), BasisError> {
+    check(limits, held).map_err(BasisError::from)?;
+    check_elements(ring, polynomials, limits, ring.ops())?;
     check_order(polynomials, limits)?;
     check_interreduced(polynomials, limits)?;
-    check_pairs(polynomials, limits, ops, basis_bytes)
+    if let Some((left, right)) = failed_pair(polynomials, limits, held)? {
+        return Err(BasisError::NotGroebner { left, right });
+    }
+    Ok(())
 }
 
 fn check_elements<D: Domain>(
@@ -926,70 +655,119 @@ fn check_interreduced<D: Domain>(
     Ok(())
 }
 
-fn check_pairs<D: Domain>(
+// This bound seals Domain. Only this module can construct the check.
+pub trait PairCriterion {
+    fn prove_pairs(check: PairCheck<'_, Self>) -> bool
+    where
+        Self: Domain;
+}
+
+pub struct PairCheck<'a, D: Domain> {
+    basis: &'a [Polynomial<D>],
+    limits: &'a ComputeLimits,
+    held: usize,
+}
+
+impl PairCriterion for PrimeField {
+    fn prove_pairs(_: PairCheck<'_, Self>) -> bool {
+        false
+    }
+}
+
+impl PairCriterion for Rationals {
+    fn prove_pairs(check: PairCheck<'_, Self>) -> bool {
+        rational::all_zero(check.basis, check.limits, check.held)
+    }
+}
+
+/// Return the first tested pair with a nonzero S-polynomial remainder.
+pub(crate) fn failed_pair<D: Domain>(
     polynomials: &[Polynomial<D>],
     limits: &ComputeLimits,
-    ops: &D::Ops,
-    basis_bytes: usize,
-) -> Result<(), BasisError> {
-    let leads = leading_monomials(polynomials);
-    for left in 0..polynomials.len() {
-        for right in (left + 1)..polynomials.len() {
-            stop(limits)?;
-            if !pair_needs_reduction(&leads, left, right) {
+    held: usize,
+) -> Result<Option<(usize, usize)>, DivisionStop> {
+    // Only success bypasses ordered division. A rejected list retains
+    // its first failing pair, including when several pairs share an lcm.
+    let proved = D::prove_pairs(PairCheck {
+        basis: polynomials,
+        limits,
+        held,
+    });
+    check(limits, held)?;
+    if proved {
+        return Ok(None);
+    }
+    ordered_failure(polynomials, limits, held)
+}
+
+fn ordered_failure<D: Domain>(
+    polynomials: &[Polynomial<D>],
+    limits: &ComputeLimits,
+    held: usize,
+) -> Result<Option<(usize, usize)>, DivisionStop> {
+    for (left, a) in polynomials.iter().enumerate() {
+        for (right, b) in polynomials.iter().enumerate().skip(left + 1) {
+            if pair_degree(polynomials, left, right, limits)?.is_none() {
                 continue;
             }
-            check(
-                limits,
-                basis_bytes.saturating_add(s_polynomial_bound(
-                    &polynomials[left],
-                    &polynomials[right],
-                    ops,
-                )),
-            )
-            .map_err(BasisError::from)?;
-            let spoly = polynomials[left].s_polynomial_checked(&polynomials[right], ops)?;
-            check(limits, basis_bytes.saturating_add(spoly.retained_bytes()))
-                .map_err(BasisError::from)?;
-            if !normal_form_with_extra(polynomials, &spoly, limits, basis_bytes)?.is_zero() {
-                return Err(BasisError::NotGroebner { left, right });
+            let ops = a.ring().ops();
+            check(limits, held.saturating_add(s_polynomial_bound(a, b, ops)))?;
+            let spoly = a.s_polynomial_checked(b, ops)?;
+            let live = held.saturating_add(spoly.retained_bytes());
+            if !remainder_with_limits(polynomials, &spoly, limits, live)?.is_zero() {
+                return Ok(Some((left, right)));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// The leading monomial of every element, or `None` for a zero element.
-pub(crate) fn leading_monomials<D: Domain>(polynomials: &[Polynomial<D>]) -> Vec<Option<Monomial>> {
-    polynomials.iter().map(|poly| poly.lm().cloned()).collect()
-}
-
-/// Report whether the S-polynomial of the pair `(left, right)` must be
-/// reduced to show that the list is a Gröbner basis.
-///
-/// A pair needs no reduction when its leading monomials are coprime (the
-/// product criterion), or when it is strictly chained: the leading
-/// monomial of some third element divides `lcm(m_left, m_right)`, and the
-/// lcm of each end with that element divides it properly. Both tests read
-/// only the leading monomials, so which pairs are skipped does not depend
-/// on the order of the checks. If every other pair reduces to zero, an
-/// induction on the lcm in the divisibility order gives every pair an lcm
-/// representation; `docs/certificate-v3.md` section 4.4 states the lemma.
-pub(crate) fn pair_needs_reduction(leads: &[Option<Monomial>], left: usize, right: usize) -> bool {
-    let (Some(Some(m_left)), Some(Some(m_right))) = (leads.get(left), leads.get(right)) else {
-        return true;
-    };
-    if m_left.is_coprime(m_right) {
-        return false;
+/// Return the lcm degree unless the product or strict chain criterion
+/// removes the pair. Each chain uses two proper divisors of this lcm.
+/// Induction on divisibility gives the representation in section 4.4 of
+/// `docs/certificate-v3.md`.
+pub(crate) fn pair_degree<D: Domain>(
+    basis: &[Polynomial<D>],
+    left: usize,
+    right: usize,
+    limits: &ComputeLimits,
+) -> Result<Option<u32>, DivisionStop> {
+    check(limits, 0)?;
+    let a = basis[left].lm().expect("basis elements are nonzero");
+    let b = basis[right].lm().expect("basis elements are nonzero");
+    if a.is_coprime(b) {
+        return Ok(None);
     }
-    let lcm = m_left.lcm(m_right);
-    !leads.iter().enumerate().any(|(index, lead)| {
-        index != left
-            && index != right
-            && lead
-                .as_ref()
-                .is_some_and(|m| m.divides(&lcm) && m.lcm(m_left) != lcm && m.lcm(m_right) != lcm)
-    })
+    let degree = a
+        .exps
+        .iter()
+        .zip(&b.exps)
+        .map(|(&x, &y)| u32::from(x.max(y)))
+        .sum();
+    for (i, g) in basis.iter().enumerate() {
+        if let Some(stop) = limits.stop_every(i) {
+            return Err(DivisionStop::Run(stop));
+        }
+        if g.lm()
+            .is_some_and(|m| m.deg < degree && chains(a, b, m, false, false))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(degree))
+}
+
+// The third lead must divide lcm(a,b). Each child lcm must miss a
+// maximal exponent unless the child's index already breaks the tie.
+fn chains(a: &Monomial, b: &Monomial, m: &Monomial, mut left: bool, mut right: bool) -> bool {
+    for ((&x, &y), &z) in a.exps.iter().zip(&b.exps).zip(&m.exps) {
+        if z > x.max(y) {
+            return false;
+        }
+        left |= x.max(z) < y;
+        right |= y.max(z) < x;
+    }
+    left && right
 }
 
 /// Report why the division stops now, or `None` to carry on.
@@ -1026,13 +804,6 @@ fn term_bytes<D: Domain>(term: &Term<D>, ops: &D::Ops, nvars: usize) -> usize {
         .saturating_add(ops.heap_bytes(&term.coeff))
 }
 
-fn basis_input_bytes<D: Domain>(polynomials: &[Polynomial<D>]) -> usize {
-    let slots = size_of::<Polynomial<D>>().saturating_mul(polynomials.len());
-    polynomials.iter().fold(slots, |bytes, polynomial| {
-        bytes.saturating_add(polynomial.retained_bytes())
-    })
-}
-
 fn scaled_polynomial_bound<D: Domain>(
     polynomial: &Polynomial<D>,
     scale_bytes: usize,
@@ -1048,7 +819,7 @@ fn scaled_polynomial_bound<D: Domain>(
     (slots.saturating_add(coefficients), coefficients)
 }
 
-fn s_polynomial_bound<D: Domain>(
+pub(crate) fn s_polynomial_bound<D: Domain>(
     left: &Polynomial<D>,
     right: &Polynomial<D>,
     ops: &D::Ops,
@@ -1075,67 +846,67 @@ fn s_polynomial_bound<D: Domain>(
         .saturating_add(quotient_monomials)
 }
 
-fn monomial_bytes(nvars: usize) -> usize {
-    heap_exps_bytes(nvars)
-}
-
-fn coefficient_division_bound<D: Domain>(
-    ops: &D::Ops,
-    numerator: &D::Coeff,
-    denominator: &D::Coeff,
-) -> usize {
-    ops.heap_bytes(numerator)
-        .saturating_add(ops.heap_bytes(denominator))
-}
-
-fn retained_terms_bytes<D: Domain>(
-    terms: &[Term<D>],
-    capacity: usize,
-    nvars: usize,
-    ops: &D::Ops,
-) -> usize {
-    let vector = size_of::<Term<D>>().saturating_mul(capacity);
-    let exponents = heap_exps_bytes(nvars).saturating_mul(terms.len());
-    let coefficients = terms.iter().fold(0usize, |bytes, term| {
-        bytes.saturating_add(ops.heap_bytes(&term.coeff))
-    });
-    vector
-        .saturating_add(exponents)
-        .saturating_add(coefficients)
-}
-
-fn reserve_term_slot<D: Domain>(
-    terms: &mut Vec<Term<D>>,
-    held: usize,
-    limits: &ComputeLimits,
-) -> Result<(), DivisionStop> {
-    if terms.len() == terms.capacity() {
-        let delta = term_capacity_delta_for_vec::<D>(terms, 1);
-        check(limits, held.saturating_add(delta))?;
-        terms.reserve_exact(1);
-        let actual =
-            size_of::<Term<D>>().saturating_mul(terms.capacity().saturating_sub(terms.len()));
-        check(limits, held.saturating_add(actual))?;
-    }
-    Ok(())
-}
-
-fn term_capacity_delta_for_vec<D: Domain>(terms: &Vec<Term<D>>, additional: usize) -> usize {
-    if additional == 0 || terms.len() < terms.capacity() {
-        return 0;
-    }
-    let needed = terms.len().saturating_add(additional);
-    let current = terms.capacity();
-    let next = needed.max(current.saturating_mul(2));
-    size_of::<Term<D>>().saturating_mul(next.saturating_sub(current))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lead(exps: &[u16]) -> Option<Monomial> {
-        Some(Monomial::from_exps(exps.iter().copied().collect()))
+    fn lead(exps: &[u16]) -> Polynomial {
+        let ring = PolynomialRing::prime_field(7, ["x", "y"]).unwrap();
+        ring.polynomial([(1, exps)]).unwrap()
+    }
+
+    fn pair_needs_reduction(basis: &[Polynomial], i: usize, j: usize) -> bool {
+        pair_degree(basis, i, j, &ComputeLimits::default())
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn division_charges_quotient_slots_when_allocated() {
+        let ring = PolynomialRing::prime_field(7, ["x", "y"]).unwrap();
+        let basis = [
+            ring.parse_polynomial("y^2").unwrap(),
+            ring.parse_polynomial("x").unwrap(),
+        ];
+        let input = ring.parse_polynomial("y + 1").unwrap();
+        let scratch_slots = basis.len() * size_of::<Vec<Term>>();
+        let quotient_slots = basis.len() * size_of::<Polynomial>();
+        let term_buffer = 2 * size_of::<Term>();
+        let peak =
+            input.retained_bytes() + scratch_slots + term_buffer + term_buffer.max(quotient_slots);
+        let limits = ComputeLimits::of_budget(&Budget::new().memory_limit(peak));
+
+        let result = divide_with_limits(&basis, &input, &limits, input.retained_bytes()).unwrap();
+        assert_eq!(result.quotients, vec![ring.zero(); basis.len()]);
+        assert_eq!(result.remainder, input);
+
+        let limits = ComputeLimits::of_budget(&Budget::new().memory_limit(peak - 1));
+        assert_eq!(
+            divide_with_limits(&basis, &input, &limits, input.retained_bytes()),
+            Err(DivisionStop::Run(RunError::Compute(
+                ComputeError::MemoryLimitExceeded
+            )))
+        );
+    }
+
+    #[test]
+    fn strict_chain_matches_explicit_lcms() {
+        let exponents: Vec<_> = (0..=3)
+            .flat_map(|x| (0..=3).map(move |y| Monomial::from_exps([x, y].into_iter().collect())))
+            .collect();
+        for a in &exponents {
+            for b in &exponents {
+                let lcm = a.lcm(b);
+                for m in &exponents {
+                    let expected = m.divides(&lcm) && m.lcm(a) != lcm && m.lcm(b) != lcm;
+                    assert_eq!(
+                        chains(a, b, m, false, false),
+                        expected,
+                        "{a:?}, {b:?}, {m:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

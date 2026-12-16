@@ -1,6 +1,5 @@
 """The Hilbert series and the dimension read off it."""
 
-import sylvester
 
 
 def test_the_series_of_a_monomial_ideal(prime_ring):

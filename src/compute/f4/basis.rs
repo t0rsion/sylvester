@@ -6,13 +6,12 @@
 //! interns its generators into the table, moves the table into
 //! [`Basis::new`], and seeds the basis with [`Basis::seed`].
 
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
-use super::field::FieldOps;
+use super::field::Small31;
 use super::monomial::{Lanes, MonomialId, MonomialTable, intern_from};
 use super::pairs::PairSet;
-use super::symbolic::Reducer;
-use super::{Deadline, F4Error};
+use super::{Deadline, F4Error, reserve};
 
 /// One generator, interned into the basis table.
 ///
@@ -31,14 +30,12 @@ pub(crate) struct InputPoly {
 ///
 /// The polynomial is monic and its monomials are strictly descending, so
 /// `monos[0]` is the leading monomial and `coeffs[0]` is 1.
+#[derive(PartialEq, Eq, Hash)]
 pub(crate) struct BasisPoly {
     /// The monomials, strictly descending, in the basis table.
     pub(crate) monos: Vec<MonomialId>,
     /// The coefficients, parallel to `monos`.
     pub(crate) coeffs: Vec<u32>,
-    /// The multiply precomputation of `coeffs`, or empty under a kernel
-    /// that needs none. Rebuild it after any change to `coeffs`.
-    pub(crate) shoup: Vec<u64>,
 }
 
 impl BasisPoly {
@@ -58,27 +55,16 @@ impl BasisPoly {
             .capacity()
             .saturating_mul(size_of::<MonomialId>())
             .saturating_add(self.coeffs.capacity().saturating_mul(size_of::<u32>()))
-            .saturating_add(self.shoup.capacity().saturating_mul(size_of::<u64>()))
     }
-}
-
-/// One element of the basis.
-struct BasisElem {
-    poly: BasisPoly,
-    redundant: bool,
 }
 
 /// One entry of the lead-divisor index.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LeadEntry {
+struct LeadEntry {
     /// The leading monomial.
     lm: MonomialId,
     /// The divisor mask of `lm`, in the table `lm` belongs to.
     mask: u32,
-    /// The total degree of `lm`.
-    deg: u32,
-    /// The number of terms of the basis element.
-    nterms: u32,
     /// The basis index of the element.
     basis: u32,
 }
@@ -88,13 +74,8 @@ pub(crate) struct LeadEntry {
 /// Buckets are sparse and sorted by degree. A dense vector indexed by
 /// degree would need one slot for every degree up to the largest lead, so
 /// one high-degree lead would force a vector of billions of empty slots.
-///
-/// The index holds ids of the basis table. Symbolic preprocessing asks
-/// about a monomial of the batch-local table, and an id and a mask are
-/// both table-local, so the scan runs on a [`LeadView`] that
-/// [`LeadIndex::project`] builds inside the asking table.
 #[derive(Default)]
-pub(crate) struct LeadIndex {
+struct LeadIndex {
     buckets: Vec<(u32, Vec<LeadEntry>)>,
 }
 
@@ -106,8 +87,8 @@ impl LeadIndex {
         }
     }
 
-    /// The number of entries.
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.buckets.iter().map(|(_, entries)| entries.len()).sum()
     }
 
@@ -117,18 +98,15 @@ impl LeadIndex {
     }
 
     /// Add one entry, keeping the buckets sorted by degree.
-    fn insert(&mut self, entry: LeadEntry) -> Result<(), F4Error> {
-        match self
-            .buckets
-            .binary_search_by_key(&entry.deg, |&(deg, _)| deg)
-        {
+    fn insert(&mut self, degree: u32, entry: LeadEntry) -> Result<(), F4Error> {
+        match self.buckets.binary_search_by_key(&degree, |&(deg, _)| deg) {
             Ok(at) => {
                 reserve(&mut self.buckets[at].1, 1)?;
                 self.buckets[at].1.push(entry);
             }
             Err(at) => {
                 reserve(&mut self.buckets, 1)?;
-                self.buckets.insert(at, (entry.deg, vec![entry]));
+                self.buckets.insert(at, (degree, vec![entry]));
             }
         }
         Ok(())
@@ -144,34 +122,6 @@ impl LeadIndex {
         if self.buckets[at].1.is_empty() {
             self.buckets.remove(at);
         }
-    }
-
-    /// Copy the index into `query`, so a scan runs inside one table.
-    ///
-    /// The copy costs one intern per live element per batch. In exchange
-    /// the scan runs inside one table, on that table's masks and packed
-    /// words, instead of comparing exponents variable by variable across
-    /// two tables.
-    pub(crate) fn project<L: Lanes>(
-        &self,
-        basis_table: &MonomialTable<L>,
-        query: &mut MonomialTable<L>,
-    ) -> Result<LeadView, F4Error> {
-        let mut entries = Vec::new();
-        reserve(&mut entries, self.len())?;
-        for (deg, bucket) in &self.buckets {
-            for entry in bucket {
-                let lm = intern_from(query, basis_table, entry.lm)?;
-                entries.push(LeadEntry {
-                    lm,
-                    mask: query.mask(lm),
-                    deg: *deg,
-                    nterms: entry.nterms,
-                    basis: entry.basis,
-                });
-            }
-        }
-        Ok(LeadView { entries })
     }
 
     /// The bytes the index holds, counting capacities.
@@ -197,89 +147,15 @@ pub(crate) struct Divisor {
     pub(crate) mult: MonomialId,
 }
 
-/// The lead-divisor index projected into one batch's table.
-///
-/// Entries are in scan order: degree ascending, and basis index ascending
-/// inside one degree. [`Reducer::First`] takes the first divisor in that
-/// order.
-pub(crate) struct LeadView {
-    entries: Vec<LeadEntry>,
-}
-
-impl LeadView {
-    /// The number of entries.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Find a divisor of `m` among the live basis elements.
-    ///
-    /// `m` and every entry belong to `query`. The result's multiplier is
-    /// interned into `query`. A degree above `deg(m)` ends the scan,
-    /// because the entries are sorted by degree.
-    pub(crate) fn find_divisor<L: Lanes>(
-        &self,
-        query: &mut MonomialTable<L>,
-        m: MonomialId,
-        reducer: Reducer,
-    ) -> Result<Option<Divisor>, F4Error> {
-        let deg = query.degree(m);
-        let mask = query.mask(m);
-        let mut best: Option<LeadEntry> = None;
-        for entry in &self.entries {
-            if entry.deg > deg {
-                break;
-            }
-            // Every threshold the divisor passes, the multiple must pass
-            // too, so this test rejects without touching the words.
-            if entry.mask & !mask != 0 || !query.divides(entry.lm, m) {
-                continue;
-            }
-            match reducer {
-                Reducer::First => {
-                    best = Some(*entry);
-                    break;
-                }
-                Reducer::Shortest => {
-                    let better = best
-                        .is_none_or(|old| (entry.nterms, entry.basis) < (old.nterms, old.basis));
-                    if better {
-                        best = Some(*entry);
-                    }
-                }
-            }
-        }
-        match best {
-            None => Ok(None),
-            Some(entry) => {
-                let mult = query
-                    .quotient(m, entry.lm)?
-                    .expect("the scan accepted this entry as a divisor");
-                Ok(Some(Divisor {
-                    basis: entry.basis,
-                    mult,
-                }))
-            }
-        }
-    }
-
-    /// The bytes the view holds, counting capacities.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        self.entries
-            .capacity()
-            .saturating_mul(size_of::<LeadEntry>())
-    }
-}
-
 /// The working basis of one run.
 pub(crate) struct Basis<L: Lanes> {
     table: MonomialTable<L>,
-    elems: Vec<BasisElem>,
+    elems: Vec<BasisPoly>,
     leads: Vec<MonomialId>,
-    source: Vec<Option<u32>>,
+    // Seeded elements occupy the first basis indices.
+    seed_sources: Vec<u32>,
     live: Vec<u32>,
     lead: LeadIndex,
-    unit: bool,
 }
 
 impl<L: Lanes> Basis<L> {
@@ -292,10 +168,9 @@ impl<L: Lanes> Basis<L> {
             table,
             elems: Vec::new(),
             leads: Vec::new(),
-            source: Vec::new(),
+            seed_sources: Vec::new(),
             live: Vec::new(),
             lead: LeadIndex::new(),
-            unit: false,
         }
     }
 
@@ -309,14 +184,9 @@ impl<L: Lanes> Basis<L> {
         self.elems.len()
     }
 
-    /// Report whether the basis holds no element.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.elems.is_empty()
-    }
-
     /// The polynomial of element `index`.
     pub(crate) fn poly(&self, index: u32) -> &BasisPoly {
-        &self.elems[index as usize].poly
+        &self.elems[index as usize]
     }
 
     /// The leading monomial of element `index`.
@@ -328,8 +198,9 @@ impl<L: Lanes> Basis<L> {
     ///
     /// A retired element is never a reducer and never takes part in a new
     /// pair. Its queued pairs stay in the queue.
+    #[cfg(test)]
     pub(crate) fn is_redundant(&self, index: u32) -> bool {
-        self.elems[index as usize].redundant
+        !self.live.contains(&index)
     }
 
     /// The live element indices, ascending.
@@ -340,12 +211,42 @@ impl<L: Lanes> Basis<L> {
     /// The public input index of element `index`, or `None` when the
     /// element comes from a batch.
     pub(crate) fn source(&self, index: u32) -> Option<u32> {
-        self.source[index as usize]
+        self.seed_sources.get(index as usize).copied()
     }
 
-    /// The lead-divisor index over the live elements.
-    pub(crate) fn lead_index(&self) -> &LeadIndex {
-        &self.lead
+    /// The public input indices of the seeded elements, in basis order.
+    pub(super) fn seeded_sources(&self) -> &[u32] {
+        &self.seed_sources
+    }
+
+    /// Return the first live divisor by degree, then by basis index.
+    /// Only the quotient enters the batch table.
+    pub(crate) fn find_divisor(
+        &self,
+        query: &mut MonomialTable<L>,
+        m: MonomialId,
+        clock: &mut Deadline,
+    ) -> Result<Option<Divisor>, F4Error> {
+        let deg = query.degree(m);
+        let mask = query.mask_in(m, &self.table);
+        for (degree, entries) in &self.lead.buckets {
+            if *degree > deg {
+                break;
+            }
+            for entry in entries {
+                clock.tick()?;
+                if entry.mask & !mask != 0 {
+                    continue;
+                }
+                if let Some(mult) = query.quotient_external(m, &self.table, entry.lm)? {
+                    return Ok(Some(Divisor {
+                        basis: entry.basis,
+                        mult,
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Report whether the basis is the unit ideal.
@@ -353,7 +254,7 @@ impl<L: Lanes> Basis<L> {
     /// The run stops as soon as this holds. The live set is then the one
     /// constant element (design section 3.2).
     pub(crate) fn is_unit(&self) -> bool {
-        self.unit
+        self.leads.last() == Some(&MonomialId::ONE)
     }
 
     /// Seed the basis from the generators (design section 3.1).
@@ -363,9 +264,9 @@ impl<L: Lanes> Basis<L> {
     /// made monic, and the survivors are inserted in increasing
     /// leading-monomial order. A nonzero constant generator gives the unit
     /// basis and stops the seeding.
-    pub(crate) fn seed<F: FieldOps<Coeff = u32>>(
+    pub(crate) fn seed(
         &mut self,
-        field: &F,
+        field: &Small31,
         inputs: Vec<InputPoly>,
         pairs: &mut PairSet,
         ws: &mut MonomialTable<L>,
@@ -375,26 +276,23 @@ impl<L: Lanes> Basis<L> {
             self.elems.is_empty(),
             "seeding runs once, on an empty basis"
         );
-        let mut kept: Vec<(u32, BasisPoly)> = Vec::new();
-        let mut seen: FxHashSet<(Vec<MonomialId>, Vec<u32>)> = FxHashSet::default();
+        let mut first = FxHashMap::default();
         for (index, input) in inputs.into_iter().enumerate() {
-            if input.monos.is_empty() {
-                continue;
+            clock.tick()?;
+            if !input.monos.is_empty() {
+                first.entry(monic(field, input)).or_insert(index as u32);
             }
-            let poly = monic(field, input);
-            if !seen.insert((poly.monos.clone(), poly.coeffs.clone())) {
-                continue;
-            }
-            kept.push((index as u32, poly));
         }
-        kept.sort_by(|a, b| self.table.cmp(a.1.lead(), b.1.lead()).then(a.0.cmp(&b.0)));
-        for (public, poly) in kept {
-            let index = self.elems.len() as u32;
+        // The input index breaks every tie independently of hash order.
+        let mut kept = first.into_iter().collect::<Vec<_>>();
+        kept.sort_unstable_by(|a, b| self.table.cmp(a.0.lead(), b.0.lead()).then(a.1.cmp(&b.1)));
+        for (poly, public) in kept {
+            reserve(&mut self.seed_sources, 1)?;
             self.insert(poly, pairs, ws, clock)?;
-            self.source[index as usize] = Some(public);
+            self.seed_sources.push(public);
             // The identity is the smallest monomial, so a constant
             // generator sorts first and stops the seeding here.
-            if self.unit {
+            if self.is_unit() {
                 break;
             }
         }
@@ -429,13 +327,8 @@ impl<L: Lanes> Basis<L> {
         let lm = poly.lead();
         reserve(&mut self.elems, 1)?;
         reserve(&mut self.leads, 1)?;
-        reserve(&mut self.source, 1)?;
         self.leads.push(lm);
-        self.source.push(None);
-        self.elems.push(BasisElem {
-            poly,
-            redundant: false,
-        });
+        self.elems.push(poly);
 
         if lm == MonomialId::ONE {
             return self.take_unit(index, pairs);
@@ -445,100 +338,18 @@ impl<L: Lanes> Basis<L> {
         self.retire(index)
     }
 
-    /// Insert several elements of one batch, smallest lead first.
-    ///
-    /// Two new elements of one batch can have leads that divide each
-    /// other, because two non-pivot columns can divide one another. Each
-    /// element therefore goes through the full insertion, one at a time.
-    ///
-    /// `assigned`, when present, receives the global basis index each
-    /// element of `polys` got, in the order of `polys`, and `None` for an
-    /// element the unit path stopped before (contract section 9.4, report
-    /// 3).
-    pub(crate) fn insert_batch(
-        &mut self,
-        polys: Vec<BasisPoly>,
-        pairs: &mut PairSet,
-        ws: &mut MonomialTable<L>,
-        clock: &mut Deadline,
-        assigned: Option<&mut Vec<Option<u32>>>,
-    ) -> Result<(), F4Error> {
-        let Some(assigned) = assigned else {
-            let mut polys = polys;
-            polys.sort_by(|a, b| self.table.cmp(a.lead(), b.lead()));
-            for poly in polys {
-                self.insert(poly, pairs, ws, clock)?;
-                if self.unit {
-                    break;
-                }
-            }
-            return Ok(());
-        };
-        // The recorder names an element by its place in `polys`, so the
-        // insertion order lives in a permutation and `polys` keeps its own
-        // order.
-        let mut order: Vec<usize> = (0..polys.len()).collect();
-        order.sort_by(|&a, &b| self.table.cmp(polys[a].lead(), polys[b].lead()));
-        let mut polys: Vec<Option<BasisPoly>> = polys.into_iter().map(Some).collect();
-        assigned.clear();
-        assigned.resize(polys.len(), None);
-        for &at in &order {
-            let poly = polys[at].take().expect("a position is taken once");
-            let index = self.elems.len() as u32;
-            self.insert(poly, pairs, ws, clock)?;
-            assigned[at] = Some(index);
-            if self.unit {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Intern one reduced row into the basis table.
-    ///
-    /// `monos` holds the row's monomials in `from`, strictly descending,
-    /// and `coeffs` holds its coefficients, monic and parallel to `monos`.
-    /// `from` is the batch-local table, whose ids mean nothing here, so
-    /// every monomial is interned again. The multiply precomputation is
-    /// built here, before the element reduces anything.
-    pub(crate) fn adopt_row<F: FieldOps<Coeff = u32>>(
+    /// Translate a batch row's monomials to the basis table, in column order.
+    pub(super) fn adopt_monomials(
         &mut self,
         from: &MonomialTable<L>,
-        monos: &[MonomialId],
-        coeffs: &[u32],
-        field: &F,
-    ) -> Result<BasisPoly, F4Error> {
-        debug_assert_eq!(monos.len(), coeffs.len(), "parallel vectors");
-        debug_assert_eq!(coeffs[0], 1, "a new element is monic");
+        monos: impl ExactSizeIterator<Item = MonomialId>,
+    ) -> Result<Vec<MonomialId>, F4Error> {
         let mut interned = Vec::new();
         reserve(&mut interned, monos.len())?;
-        for &mono in monos {
+        for mono in monos {
             interned.push(intern_from(&mut self.table, from, mono)?);
         }
-        let mut owned = Vec::new();
-        reserve(&mut owned, coeffs.len())?;
-        owned.extend_from_slice(coeffs);
-        let mut shoup = Vec::new();
-        field.precompute(&owned, &mut shoup);
-        Ok(BasisPoly {
-            monos: interned,
-            coeffs: owned,
-            shoup,
-        })
-    }
-
-    /// Replace the polynomial of element `index`, keeping its lead.
-    ///
-    /// Final interreduction reduces a tail and leaves the leading term
-    /// alone (design section 3.8). The leading monomial decides
-    /// redundancy and the lead-divisor index, so it must not change here.
-    pub(crate) fn replace_tail(&mut self, index: u32, poly: BasisPoly) {
-        debug_assert_eq!(
-            poly.lead(),
-            self.leads[index as usize],
-            "interreduction keeps the leading monomial"
-        );
-        self.elems[index as usize].poly = poly;
+        Ok(interned)
     }
 
     /// The bytes the basis holds, counting capacities.
@@ -546,21 +357,21 @@ impl<L: Lanes> Basis<L> {
         let elems = self
             .elems
             .iter()
-            .map(|elem| elem.poly.memory_bytes())
+            .map(BasisPoly::memory_bytes)
             .fold(0, usize::saturating_add);
         self.table
             .memory_bytes()
             .saturating_add(elems)
-            .saturating_add(self.elems.capacity().saturating_mul(size_of::<BasisElem>()))
+            .saturating_add(self.elems.capacity().saturating_mul(size_of::<BasisPoly>()))
             .saturating_add(
                 self.leads
                     .capacity()
                     .saturating_mul(size_of::<MonomialId>()),
             )
             .saturating_add(
-                self.source
+                self.seed_sources
                     .capacity()
-                    .saturating_mul(size_of::<Option<u32>>()),
+                    .saturating_mul(size_of::<u32>()),
             )
             .saturating_add(self.live.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.lead.memory_bytes())
@@ -576,36 +387,30 @@ impl<L: Lanes> Basis<L> {
             .iter()
             .any(|&g| self.table.divides(self.leads[g as usize], lm));
         if covered {
-            self.elems[index as usize].redundant = true;
             return Ok(());
         }
-        for &g in &self.live {
-            let lm_g = self.leads[g as usize];
-            if lm_g != lm && self.table.divides(lm, lm_g) {
-                self.elems[g as usize].redundant = true;
-                self.lead.remove(g, self.table.degree(lm_g));
+        self.live.retain(|&g| {
+            let old = self.leads[g as usize];
+            if self.table.divides(lm, old) {
+                self.lead.remove(g, self.table.degree(old));
+                return false;
             }
-        }
-        let elems = &self.elems;
-        self.live.retain(|&g| !elems[g as usize].redundant);
+            true
+        });
         reserve(&mut self.live, 1)?;
         self.live.push(index);
-        self.lead.insert(LeadEntry {
-            lm,
-            mask: self.table.mask(lm),
-            deg: self.table.degree(lm),
-            nterms: self.elems[index as usize].poly.len() as u32,
-            basis: index,
-        })
+        self.lead.insert(
+            self.table.degree(lm),
+            LeadEntry {
+                lm,
+                mask: self.table.mask(lm),
+                basis: index,
+            },
+        )
     }
 
     /// Take the unit basis, because element `index` is a nonzero constant.
     fn take_unit(&mut self, index: u32, pairs: &mut PairSet) -> Result<(), F4Error> {
-        self.unit = true;
-        for elem in &mut self.elems {
-            elem.redundant = true;
-        }
-        self.elems[index as usize].redundant = false;
         self.live.clear();
         reserve(&mut self.live, 1)?;
         self.live.push(index);
@@ -613,18 +418,19 @@ impl<L: Lanes> Basis<L> {
         // The identity divides every leading monomial, so every other
         // element is retired and no pair can add anything.
         pairs.clear();
-        self.lead.insert(LeadEntry {
-            lm: MonomialId::ONE,
-            mask: self.table.mask(MonomialId::ONE),
-            deg: 0,
-            nterms: 1,
-            basis: index,
-        })
+        self.lead.insert(
+            0,
+            LeadEntry {
+                lm: MonomialId::ONE,
+                mask: self.table.mask(MonomialId::ONE),
+                basis: index,
+            },
+        )
     }
 }
 
 /// Scale a generator to make it monic.
-fn monic<F: FieldOps<Coeff = u32>>(field: &F, input: InputPoly) -> BasisPoly {
+fn monic(field: &Small31, input: InputPoly) -> BasisPoly {
     let InputPoly { monos, mut coeffs } = input;
     if coeffs[0] != 1 {
         let inv = field.inv(coeffs[0]);
@@ -634,23 +440,7 @@ fn monic<F: FieldOps<Coeff = u32>>(field: &F, input: InputPoly) -> BasisPoly {
             *c = field.reduce_acc(u64::from(*c) * u64::from(inv));
         }
     }
-    let mut shoup = Vec::new();
-    field.precompute(&coeffs, &mut shoup);
-    BasisPoly {
-        monos,
-        coeffs,
-        shoup,
-    }
-}
-
-/// Grow `vec` by `extra` slots, or report an exhausted memory budget.
-///
-/// Every growth of an engine structure goes through this, so a failed
-/// allocation is a typed budget report and not a panic (design section
-/// 3.9).
-pub(crate) fn reserve<T>(vec: &mut Vec<T>, extra: usize) -> Result<(), F4Error> {
-    vec.try_reserve(extra)
-        .map_err(|_| F4Error::MemoryLimitExceeded)
+    BasisPoly { monos, coeffs }
 }
 
 #[cfg(test)]
@@ -668,7 +458,6 @@ mod tests {
         pairs: PairSet,
         ws: MonomialTable<Lanes8>,
         field: Small31,
-        nvars: usize,
     }
 
     impl Fixture {
@@ -678,7 +467,6 @@ mod tests {
                 pairs: PairSet::new(),
                 ws: MonomialTable::new(nvars),
                 field: Small31::new(P),
-                nvars,
             }
         }
 
@@ -700,15 +488,9 @@ mod tests {
                 monos.push(self.basis.table.intern(e).unwrap());
             }
             let coeffs = vec![1; monos.len()];
-            let mut shoup = Vec::new();
-            self.field.precompute(&coeffs, &mut shoup);
             self.basis
                 .insert(
-                    BasisPoly {
-                        monos,
-                        coeffs,
-                        shoup,
-                    },
+                    BasisPoly { monos, coeffs },
                     &mut self.pairs,
                     &mut self.ws,
                     &mut Deadline::none(),
@@ -735,7 +517,7 @@ mod tests {
         assert!(fixture.basis.is_redundant(0));
         assert!(!fixture.basis.is_redundant(1));
         assert_eq!(fixture.basis.live(), &[1]);
-        assert_eq!(fixture.basis.lead_index().len(), 1);
+        assert_eq!(fixture.basis.lead.len(), 1);
     }
 
     #[test]
@@ -899,13 +681,8 @@ mod tests {
                 fixture.insert(&tail);
             }
 
-            let mut query = MonomialTable::<Lanes8>::new(nvars);
-            let view = fixture
-                .basis
-                .lead_index()
-                .project(fixture.basis.table(), &mut query)
-                .unwrap();
-            assert_eq!(view.len(), fixture.basis.live().len());
+            let mut query = MonomialTable::<Lanes8>::with_max_exponent(nvars, 113);
+            assert_eq!(fixture.basis.lead.len(), fixture.basis.live().len());
 
             for target in random_monomials(&mut rng, 16, nvars, 5) {
                 let m = query.intern(&target).unwrap();
@@ -924,15 +701,22 @@ mod tests {
                     .collect();
                 divisors.sort_unstable();
 
-                let found = view.find_divisor(&mut query, m, Reducer::First).unwrap();
+                let found = fixture
+                    .basis
+                    .find_divisor(&mut query, m, &mut Deadline::none())
+                    .unwrap();
                 match divisors.first() {
                     None => assert!(found.is_none()),
                     Some(&(_, expected)) => {
                         let found = found.expect("a divisor exists");
                         assert_eq!(found.basis, expected);
                         let lm = fixture.basis.lead(expected);
-                        let lm_query = intern_from(&mut query, fixture.basis.table(), lm).unwrap();
-                        assert_eq!(query.mul(found.mult, lm_query).unwrap(), m);
+                        assert_eq!(
+                            query
+                                .mul_external(found.mult, fixture.basis.table(), lm)
+                                .unwrap(),
+                            m
+                        );
                     }
                 }
             }
@@ -940,30 +724,21 @@ mod tests {
     }
 
     #[test]
-    fn the_shortest_reducer_has_the_fewest_terms() {
+    fn the_first_divisor_wins_even_when_a_later_one_is_shorter() {
         let mut fixture = Fixture::new(2);
         // Two live elements with leads x and y, of three and two terms.
         fixture.insert(&[&[1, 0], &[0, 1], &[0, 0]]);
         fixture.insert(&[&[0, 1], &[0, 0]]);
 
         let mut query = MonomialTable::<Lanes8>::new(2);
-        let view = fixture
-            .basis
-            .lead_index()
-            .project(fixture.basis.table(), &mut query)
-            .unwrap();
         let m = query.intern(&[1, 1]).unwrap();
 
-        let first = view
-            .find_divisor(&mut query, m, Reducer::First)
-            .unwrap()
-            .unwrap();
-        let shortest = view
-            .find_divisor(&mut query, m, Reducer::Shortest)
+        let first = fixture
+            .basis
+            .find_divisor(&mut query, m, &mut Deadline::none())
             .unwrap()
             .unwrap();
         assert_eq!(first.basis, 0);
-        assert_eq!(shortest.basis, 1);
     }
 
     /// The naive divisibility test over exponent vectors.

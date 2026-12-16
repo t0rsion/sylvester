@@ -94,15 +94,16 @@ pub(crate) fn assemble(
     ring: &PolynomialRing,
     input: &[Polynomial],
     basis: &[Polynomial],
-    recorder: Recorder,
+    recorder: Recorder<'_>,
 ) -> Result<(Vec<u8>, usize), CertifyError> {
     let modulus = ring.modulus();
     let nvars = ring.nvars();
     let (recording, mut budget) = recorder.finish()?;
     validate_parts(input, basis, &recording, nvars)?;
-    hold_parts(input, basis, &mut budget)?;
+    budget.check_stop()?;
+    budget.hold_polys(basis)?;
     let trace = prepare_trace(recording, &mut budget)?;
-    let (membership, divisions) = membership_traces(input, basis, ring.ops(), &mut budget)?;
+    let (membership, divisions) = membership_traces(input, basis, &mut budget)?;
     let pairs = pair_witnesses(basis, ring.ops(), divisions, &mut budget)?;
     write_certificate(
         modulus,
@@ -161,17 +162,6 @@ fn validate_basis(basis: &[Polynomial], nvars: usize) -> Result<(), CertifyError
     Ok(())
 }
 
-fn hold_parts(
-    input: &[Polynomial],
-    basis: &[Polynomial],
-    budget: &mut WriterBudget,
-) -> Result<(), CertifyError> {
-    budget.check_stop()?;
-    budget.hold_polys(input)?;
-    budget.hold_polys(basis)?;
-    Ok(())
-}
-
 fn prepare_trace(
     recording: Recording,
     budget: &mut WriterBudget,
@@ -204,14 +194,13 @@ fn trace_size(nodes: &[Node], keep: &[bool]) -> Result<(usize, usize), CertifyEr
 fn membership_traces(
     input: &[Polynomial],
     basis: &[Polynomial],
-    ops: &crate::ring::PrimeOps,
     budget: &mut WriterBudget,
 ) -> Result<(Vec<Vec<Step>>, usize), CertifyError> {
     let mut divisions = 0usize;
     let mut membership = Vec::with_capacity(input.len());
     for (index, poly) in input.iter().enumerate() {
         budget.check_stop()?;
-        let Some(trace) = divide(poly, basis, ops, budget)? else {
+        let Some(trace) = divide(poly, basis, budget)? else {
             return Err(EmitterFault::InputHasRemainder { input: index }.into());
         };
         divisions = charge_division(&trace, divisions)?;

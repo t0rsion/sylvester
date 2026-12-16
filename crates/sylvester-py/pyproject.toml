@@ -4,10 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "sylvester"
-version = "0.5.0"
+version = "0.6.0"
 description = "Gröbner bases and finite quotient algebras over prime fields and the rationals, with independent certificate verifiers"
+# Maturin moves pyproject.toml to the workspace root in the source archive.
+dynamic = ["readme"]
 requires-python = ">=3.10"
 license = "MIT OR Apache-2.0"
+license-files = ["licenses/LICENSE-APACHE", "licenses/LICENSE-MIT"]
 keywords = ["groebner", "f4", "algebra", "polynomial", "mathematics"]
 # "Private :: Do Not Upload" is not a registered classifier, so PyPI
 # refuses the distribution. The package is never published while

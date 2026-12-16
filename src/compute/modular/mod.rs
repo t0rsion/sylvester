@@ -8,7 +8,7 @@
 //! observes.
 
 mod check;
-mod crt;
+pub(crate) mod crt;
 pub(crate) mod primes;
 mod reconstruct;
 
@@ -20,11 +20,12 @@ use std::thread;
 
 use num_traits::Zero;
 
+use crate::compute::f4;
 use crate::compute::{
     self, Backend, ComputeError, ComputeLimits, ComputeOptions, RationalOptions, RationalStop,
     RunError,
 };
-use crate::poly::{Monomial, Polynomial, Term, heap_exps_bytes};
+use crate::poly::{Monomial, Polynomial, Term, heap_exps_bytes, polynomial_bytes};
 use crate::ring::field::residue;
 use crate::ring::rational::{ClearedPolynomial, limb_bytes};
 use crate::ring::{Established, ModularLift, PolynomialRing, PrimeField, Rationals};
@@ -41,16 +42,27 @@ fn spawn_runs<'scope, 'env>(
     primes: &[Prime],
     run_limits: &ComputeLimits,
     spawned: &mut usize,
+    plan: &'scope mut Option<f4::Plan>,
 ) -> Vec<PrimeHandle<'scope>>
 where
     'env: 'scope,
 {
     let mut handles = Vec::with_capacity(primes.len());
+    // The first worker records while its peers compute independent images.
+    // The next wave borrows the completed plan without a lock.
+    let (mut learn, shared) = match plan {
+        Some(saved) => (None, Some(&*saved)),
+        empty => (Some(empty), None),
+    };
     for prime in primes {
+        let job = match learn.take() {
+            Some(slot) => Layout::Learn(slot),
+            None => shared.map_or(Layout::Cold, Layout::Apply),
+        };
         let value = prime.value;
         let limits = run_limits.clone();
         let started =
-            thread::Builder::new().spawn_scoped(scope, move || run_one(input, value, &limits));
+            thread::Builder::new().spawn_scoped(scope, move || run_one(input, value, &limits, job));
         *spawned += usize::from(started.is_ok());
         handles.push(started.ok());
     }
@@ -115,17 +127,16 @@ pub(crate) fn groebner_basis_within(
 /// What one rational run reads and never changes.
 struct Input<'a> {
     ring: &'a PolynomialRing<Rationals>,
-    /// The nonzero generators, in the order the caller gave them.
-    generators: Vec<Polynomial<Rationals>>,
-    /// The generators with their denominators cleared and their content
-    /// divided out.
+    generators: &'a [Polynomial<Rationals>],
+    /// The nonzero generators, cleared in input order.
     cleared: Vec<ClearedPolynomial>,
     /// The bytes `cleared` holds, which the ledger charges for the whole
     /// run.
     cleared_bytes: usize,
-    /// The bytes `generators` holds. The driver keeps the rational
-    /// generators for T1, so the ledger charges them next to `cleared`.
+    /// The retained bytes of the rational generators.
     generators_bytes: usize,
+    /// A modular ring and its generator images, before any term drops out.
+    image_bytes: usize,
     backend: Backend,
     stop: RationalStop,
     /// The absolute deadline and the memory limit of the whole run.
@@ -140,7 +151,7 @@ impl<'a> Input<'a> {
     /// The deadline covers this too, so it is read once per generator.
     fn new(
         ring: &'a PolynomialRing<Rationals>,
-        generators: &[Polynomial<Rationals>],
+        generators: &'a [Polynomial<Rationals>],
         options: &RationalOptions,
         limits: &ComputeLimits,
     ) -> Result<Self, RunError> {
@@ -148,28 +159,17 @@ impl<'a> Input<'a> {
             threads: Some(1),
             ..limits.clone()
         };
-        let generators: Vec<Polynomial<Rationals>> = generators
-            .iter()
-            .filter(|f| !f.is_zero())
-            .cloned()
-            .collect();
-        let mut cleared = Vec::with_capacity(generators.len());
-        let mut cleared_bytes = 0usize;
-        let mut generators_bytes = 0usize;
-        for generator in &generators {
-            if let Some(stop) = limits.stop() {
-                return Err(stop);
-            }
-            let polynomial = ClearedPolynomial::of(generator, &limits)?;
-            cleared_bytes = cleared_bytes.saturating_add(polynomial.heap_bytes(ring.nvars()));
-            generators_bytes = generators_bytes.saturating_add(generator.heap_bytes());
-            cleared.push(polynomial);
-            if let Some(limit) = limits.memory
-                && cleared_bytes.saturating_add(generators_bytes) > limit
-            {
-                return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
-            }
-        }
+        let generators_bytes = if limits.memory.is_some() {
+            polynomial_bytes(generators, generators.len())
+        } else {
+            0
+        };
+        let local = limits
+            .after_reserving(generators_bytes)
+            .ok_or(RunError::Compute(ComputeError::MemoryLimitExceeded))?;
+        let (cleared, cleared_bytes) =
+            ClearedPolynomial::clear_all(generators.iter().filter(|f| !f.is_zero()), &local)?;
+        let image_bytes = ClearedPolynomial::image_bytes(&cleared, ring.variables(), &limits)?;
         let concurrency = options
             .compute
             .threads
@@ -181,6 +181,7 @@ impl<'a> Input<'a> {
             cleared,
             cleared_bytes,
             generators_bytes,
+            image_bytes,
             backend: options.compute.backend,
             stop: options.stop,
             limits,
@@ -194,11 +195,18 @@ struct Run {
     prime: u64,
     /// The primes the driver skipped before this one.
     skipped_before: usize,
-    /// The leading monomials of the basis, which name the category.
-    category: Vec<Monomial>,
     basis: Vec<Polynomial<PrimeField>>,
     /// The bytes the basis holds.
     bytes: usize,
+}
+
+impl Run {
+    fn belongs_to(&self, category: &[Monomial]) -> bool {
+        self.basis
+            .iter()
+            .map(Polynomial::lm)
+            .eq(category.iter().map(Some))
+    }
 }
 
 /// What the driver decided after it consumed one run.
@@ -207,30 +215,63 @@ enum Progress {
     Continue,
     /// The run reported its memory share exhausted. Run the same prime
     /// alone with the whole residual.
-    RetryAlone,
-    /// The stopping rule is met and the basis is the result.
-    Stop(Vec<Polynomial<Rationals>>, Established),
-    /// The stopping rule is met and the exact tests decide.
-    Test(Vec<Polynomial<Rationals>>),
+    RetryAlone(Prime),
+    /// Join the wave before checking or returning this candidate.
+    Ready,
+}
+
+struct Candidate {
+    basis: Vec<Polynomial<Rationals>>,
+    confirmations: usize,
+    rejected: bool,
+}
+
+impl Candidate {
+    /// A prior lift meets the bounds for the larger modulus. If its
+    /// reduction agrees with the new run, uniqueness gives the same lift.
+    /// A support change falls back to full reconstruction, even when a
+    /// nonzero coefficient merely vanishes at this prime.
+    fn agrees(&self, run: &Run, limits: &ComputeLimits) -> Result<bool, RunError> {
+        let p = run.prime;
+        if self.basis.len() != run.basis.len() {
+            return Ok(false);
+        }
+        for (old, new) in self.basis.iter().zip(&run.basis) {
+            if old.terms.len() != new.terms.len() {
+                return Ok(false);
+            }
+            for (i, (a, b)) in old.terms.iter().zip(&new.terms).enumerate() {
+                if let Some(stop) = limits.stop_every(i) {
+                    return Err(stop);
+                }
+                // A reduced fraction whose denominator is zero modulo p
+                // cannot pass this cross product.
+                if a.mono != b.mono
+                    || residue(a.coeff.numer(), p)
+                        != b.coeff.value() * residue(a.coeff.denom(), p) % p
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// The state machine of section 3.7 of `docs/rational-design.md`.
 struct State {
+    /// Only unbounded F4 runs retain a layout across waves.
+    plan: Option<f4::Plan>,
     sequence: Sequence,
-    /// The number of primes of the sequence the driver consumed.
-    consumed: usize,
     retained: Vec<Run>,
     /// One count per category, keyed by its leading monomials.
     counts: BTreeMap<Vec<Monomial>, usize>,
     prevalent: Option<Vec<Monomial>>,
+    /// Rebuilt from retained runs on a category change or after eviction.
     accumulator: Option<Accumulator>,
-    candidate: Option<Vec<Polynomial<Rationals>>>,
-    /// The runs that left the candidate unchanged.
-    confirmations: usize,
-    /// The held candidate failed the exact tests.
-    rejected: bool,
-    /// The next wave runs one prime with the whole residual.
-    retry_alone: bool,
+    candidate: Option<Candidate>,
+    /// The shares that still cover workers or results held by their handles.
+    unjoined_bytes: usize,
     /// The largest number of prime runs one wave started at once. It
     /// counts what the driver started, not what the caller asked for: a
     /// thread the machine refuses leaves the run on the calling thread.
@@ -240,16 +281,14 @@ struct State {
 impl State {
     fn new() -> Self {
         State {
+            plan: None,
             sequence: Sequence::new(),
-            consumed: 0,
             retained: Vec::new(),
             counts: BTreeMap::new(),
             prevalent: None,
             accumulator: None,
             candidate: None,
-            confirmations: 0,
-            rejected: false,
-            retry_alone: false,
+            unjoined_bytes: 0,
             concurrency: 0,
         }
     }
@@ -262,65 +301,111 @@ impl State {
                 concurrency: self.concurrency,
             });
         }
+        let mut next = Progress::Continue;
         loop {
-            match self.wave(input)? {
-                Progress::Continue => {}
-                Progress::RetryAlone => self.retry_alone = true,
-                Progress::Stop(basis, established) => {
-                    return Ok(Outcome {
-                        basis,
-                        lift: self.lift(established),
-                        concurrency: self.concurrency,
-                    });
+            next = match next {
+                Progress::Continue => self.wave(input)?,
+                Progress::RetryAlone(prime) => {
+                    self.plan = None;
+                    self.one(input, prime, Layout::Cold)?
                 }
-                Progress::Test(basis) => {
-                    // Every prime run is joined by now, so the tests hold
-                    // the whole residual, less the copy of the candidate
-                    // they run on, which is live next to the held one. The
-                    // flag is fresh, because a flag is never reset.
-                    let copy = basis_bytes(&basis);
-                    let limits = ComputeLimits {
-                        memory: self.residual(input).map(|bytes| bytes.saturating_sub(copy)),
-                        cancel: Some(Arc::new(AtomicBool::new(false))),
-                        external_cancel: input.limits.cancel.clone(),
-                        ..input.limits.clone()
-                    };
-                    if check::contains_input(&input.generators, &basis, &limits)? {
-                        return Ok(Outcome {
-                            basis,
-                            lift: self.lift(Established::ContainsInput),
-                            concurrency: self.concurrency,
-                        });
+                Progress::Ready => {
+                    if let Some(outcome) = self.finish(input)? {
+                        return Ok(outcome);
                     }
-                    self.rejected = true;
+                    Progress::Continue
                 }
-            }
+            };
         }
+    }
+
+    fn finish(&mut self, input: &Input) -> Result<Option<Outcome>, RunError> {
+        let mut lift = self.lift(Established::Unchanged);
+        // T1 and T2 need only the candidate and the input. The retained
+        // runs suffice to restore the accumulator if a check fails.
+        self.accumulator = None;
+        self.plan = None;
+        if matches!(input.stop, RationalStop::ContainsInput { .. }) {
+            // All prime workers have joined. T2 can use the full thread count.
+            let limits = ComputeLimits {
+                threads: Some(input.concurrency),
+                memory: self.residual(input),
+                ..input.limits.clone()
+            };
+            let candidate = self.candidate.as_mut().expect("a candidate is ready");
+            if !check::contains_input(input.generators, &candidate.basis, &limits)? {
+                candidate.rejected = true;
+                return Ok(None);
+            }
+            lift.established = Established::ContainsInput;
+        }
+        Ok(Some(Outcome {
+            lift,
+            basis: self.candidate.take().expect("a candidate is ready").basis,
+            concurrency: self.concurrency,
+        }))
+    }
+
+    fn serial(&mut self, input: &Input, prime: Prime) -> Result<Progress, RunError> {
+        let mut plan = self.plan.take();
+        let job = match &mut plan {
+            Some(saved) => Layout::Apply(saved),
+            slot => Layout::Learn(slot),
+        };
+        let result = self.one(input, prime, job);
+        self.plan = plan;
+        result
+    }
+
+    /// A single prime needs no worker or cancellation group. A retry
+    /// starts here after the speculative wave has joined.
+    fn one(&mut self, input: &Input, prime: Prime, layout: Layout) -> Result<Progress, RunError> {
+        self.concurrency = self.concurrency.max(1);
+        let limits = ComputeLimits {
+            memory: self.residual(input),
+            ..input.limits.clone()
+        };
+        let applying = matches!(layout, Layout::Apply(_));
+        let result = run_one(input, prime.value, &limits, layout);
+        // A single run can reclaim the CRT storage once. Its retry must
+        // either consume the prime or report the exhausted limit.
+        if matches!(
+            result,
+            Err(RunError::Compute(ComputeError::MemoryLimitExceeded))
+        ) && (applying || (limits.memory.is_some() && self.accumulator.is_some()))
+        {
+            self.accumulator = None;
+            return Ok(Progress::RetryAlone(prime));
+        }
+        let basis = result?;
+        if let Some(stop) = input.limits.stop() {
+            return Err(stop);
+        }
+        self.consume(input, prime, basis)
     }
 
     /// Run one wave of primes and consume the results in sequence order.
     ///
-    /// The wave holds `concurrency` primes, or one after a run reported
-    /// its memory share exhausted. A result the driver does not consume is
-    /// discarded whole, and its prime stays unconsumed, so the primes the
-    /// driver consumes are the same at every thread count.
+    /// Discarding a suffix leaves its primes unconsumed. Every thread
+    /// count therefore sees the same prime sequence.
     fn wave(&mut self, input: &Input) -> Result<Progress, RunError> {
         if let Some(stop) = input.limits.stop() {
             return Err(stop);
         }
-        let residual = self.residual(input);
-        if residual == Some(0) {
-            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
-        }
-
         let primes = self.next_primes(input)?;
-        if primes.is_empty() {
-            return Err(RunError::Compute(ComputeError::PrimesExhausted));
+        match primes.as_slice() {
+            [] => return Err(RunError::Compute(ComputeError::PrimesExhausted)),
+            [prime] => return self.serial(input, *prime),
+            _ => {}
+        }
+        let residual = self.residual(input);
+        if residual.is_some_and(|bytes| bytes / primes.len() < input.image_bytes) {
+            return self.serial(input, primes[0]);
         }
 
         let flag = Arc::new(AtomicBool::new(false));
         let run_limits = ComputeLimits {
-            memory: residual.map(|bytes| (bytes / primes.len()).max(1)),
+            memory: residual.map(|bytes| bytes / primes.len()),
             cancel: Some(flag.clone()),
             external_cancel: input.limits.cancel.clone(),
             ..input.limits.clone()
@@ -338,10 +423,15 @@ impl State {
         flag: &Arc<AtomicBool>,
     ) -> (Result<Progress, RunError>, usize) {
         let mut outcome: Result<Progress, RunError> = Ok(Progress::Continue);
+        let share = run_limits.memory.unwrap_or(0);
+        // A failed spawn still needs its share for the synchronous fallback.
+        self.unjoined_bytes = share * primes.len();
+        let mut retry_consume = false;
         let mut spawned = 0usize;
         let mut on_this_thread = false;
+        let mut plan = self.plan.take();
         thread::scope(|scope| {
-            let handles = spawn_runs(scope, input, primes, run_limits, &mut spawned);
+            let handles = spawn_runs(scope, input, primes, run_limits, &mut spawned, &mut plan);
             for (offset, handle) in handles.into_iter().enumerate() {
                 if !matches!(outcome, Ok(Progress::Continue)) {
                     flag.store(true, Ordering::Relaxed);
@@ -354,12 +444,22 @@ impl State {
                     run_limits,
                     &mut on_this_thread,
                 );
+                // The handle can hold either a live run or its finished basis.
+                self.unjoined_bytes -= share;
                 outcome = match input.limits.stop() {
                     Some(stop) => Err(stop),
                     None => self.advance_prime(input, primes[offset], result),
                 };
-                if matches!(outcome, Ok(Progress::Continue)) {
-                    self.retry_alone = false;
+                if self.unjoined_bytes != 0
+                    && matches!(
+                        outcome,
+                        Err(RunError::Compute(ComputeError::MemoryLimitExceeded))
+                    )
+                {
+                    // Rebuild from the recorded votes. Folding the last
+                    // prime twice would invalidate the CRT modulus.
+                    self.accumulator = None;
+                    retry_consume = true;
                 }
             }
             if matches!(outcome, Ok(Progress::Continue))
@@ -369,20 +469,26 @@ impl State {
             }
             flag.store(true, Ordering::Relaxed);
         });
+        self.unjoined_bytes = 0;
+        self.plan = plan;
+        if retry_consume {
+            outcome = self.consume_recorded(input);
+        }
         let started = spawned.saturating_add(usize::from(on_this_thread));
         (outcome, started)
     }
 
     fn next_primes(&mut self, input: &Input) -> Result<Vec<Prime>, RunError> {
-        let width = if self.retry_alone {
-            1
-        } else {
-            input.concurrency
-        };
+        // A speculative prime must at least fit its images and cache slot.
+        // A serial retry can reclaim the accumulator if even one cannot fit.
+        let width = self.residual(input).map_or(input.concurrency, |room| {
+            let floor = input.image_bytes.saturating_add(size_of::<Prime>());
+            (room / floor).clamp(1, input.concurrency)
+        });
         let mut primes = Vec::with_capacity(width);
         for offset in 0..width {
             let next = self.sequence.at(
-                self.consumed + offset,
+                self.retained.len() + offset,
                 |value| usable(value, &input.cleared),
                 &input.limits,
             )?;
@@ -402,8 +508,8 @@ impl State {
     ) -> Result<Progress, RunError> {
         match result {
             Ok(basis) => self.consume(input, prime, basis),
-            Err(RunError::Compute(ComputeError::MemoryLimitExceeded)) if !self.retry_alone => {
-                Ok(Progress::RetryAlone)
+            Err(RunError::Compute(ComputeError::MemoryLimitExceeded)) => {
+                Ok(Progress::RetryAlone(prime))
             }
             Err(error) => Err(error),
         }
@@ -416,8 +522,22 @@ impl State {
         prime: Prime,
         basis: Vec<Polynomial<PrimeField>>,
     ) -> Result<Progress, RunError> {
-        let category = self.record_run(prime, basis);
-        if !self.fold_run(input, prime.value, &category)? {
+        self.record_run(prime, basis);
+        self.consume_recorded(input)
+    }
+
+    fn consume_recorded(&mut self, input: &Input) -> Result<Progress, RunError> {
+        if let Some(stop) = input.limits.stop() {
+            return Err(stop);
+        }
+        if input
+            .limits
+            .memory
+            .is_some_and(|cap| self.held(input) > cap)
+        {
+            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+        }
+        if !self.fold_run(input)? {
             return Ok(Progress::Continue);
         }
         let accumulator = self
@@ -428,18 +548,44 @@ impl State {
             return Ok(Progress::Continue);
         }
 
-        let Some(lifted) = self.lift_candidate(input)? else {
-            self.reset_candidate();
-            return Ok(Progress::Continue);
-        };
-        self.update_candidate(lifted);
-        if self.confirmations < confirmations(input.stop) {
-            return Ok(Progress::Continue);
-        }
-        self.finish_candidate(input)
+        self.update_candidate(input)?;
+        Ok(self.candidate_progress(input.stop))
     }
 
-    fn record_run(&mut self, prime: Prime, basis: Vec<Polynomial<PrimeField>>) -> Vec<Monomial> {
+    fn candidate_progress(&self, stop: RationalStop) -> Progress {
+        match &self.candidate {
+            Some(c) if !c.rejected && c.confirmations >= confirmations(stop) => Progress::Ready,
+            _ => Progress::Continue,
+        }
+    }
+
+    fn update_candidate(&mut self, input: &Input) -> Result<(), RunError> {
+        let last = self.retained.last().expect("the run was recorded");
+        if let Some(candidate) = &mut self.candidate
+            && candidate.agrees(last, &input.limits)?
+        {
+            candidate.confirmations += 1;
+            return Ok(());
+        }
+        let Some(basis) = self.lift_candidate(input)? else {
+            self.candidate = None;
+            return Ok(());
+        };
+        if let Some(candidate) = &mut self.candidate
+            && candidate.basis == basis
+        {
+            candidate.confirmations += 1;
+        } else {
+            self.candidate = Some(Candidate {
+                basis,
+                confirmations: 0,
+                rejected: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_run(&mut self, prime: Prime, basis: Vec<Polynomial<PrimeField>>) {
         let category = basis
             .iter()
             .map(|element| {
@@ -449,86 +595,46 @@ impl State {
                     .expect("a basis element is not the zero polynomial")
             })
             .collect::<Vec<_>>();
-        let bytes = basis.iter().fold(0usize, |bytes, element| {
-            bytes.saturating_add(element.heap_bytes())
+        let ring_bytes = basis.first().map_or(0, |f| {
+            PolynomialRing::<PrimeField>::allocation_bytes(f.ring().variables())
         });
+        let bytes = polynomial_bytes(&basis, basis.capacity()).saturating_add(ring_bytes);
         self.retained.push(Run {
             prime: prime.value,
             skipped_before: prime.skipped_before,
-            category: category.clone(),
             basis,
             bytes,
         });
-        self.consumed += 1;
-        *self.counts.entry(category.clone()).or_insert(0) += 1;
-        category
+        *self.counts.entry(category).or_insert(0) += 1;
     }
 
-    fn fold_run(
-        &mut self,
-        input: &Input,
-        prime: u64,
-        category: &[Monomial],
-    ) -> Result<bool, RunError> {
+    fn fold_run(&mut self, input: &Input) -> Result<bool, RunError> {
         let prevalent = self.prevalent();
-        if self.prevalent.as_ref() != Some(&prevalent) {
-            self.prevalent = Some(prevalent);
+        if self.prevalent.as_deref() != Some(prevalent) {
+            self.prevalent = Some(prevalent.to_vec());
+            self.accumulator = None;
+            self.candidate = None;
             self.rebuild(input)?;
-            self.reset_candidate();
             return Ok(true);
         }
-        if category != prevalent {
+        let last = self.retained.last().expect("the run was recorded");
+        if !last.belongs_to(prevalent) {
             return Ok(false);
         }
-        let index = self.retained.len() - 1;
-        let accumulator = self
-            .accumulator
-            .as_mut()
-            .expect("a prevalent category holds an accumulator");
-        accumulator.fold(&self.retained[index].basis, prime, &input.limits)?;
+        if let Some(mut accumulator) = self.accumulator.take() {
+            accumulator.fold(&last.basis, last.prime, &self.fold_limits(input))?;
+            self.accumulator = Some(accumulator);
+        } else {
+            self.rebuild(input)?;
+        }
         Ok(true)
-    }
-
-    fn reset_candidate(&mut self) {
-        self.candidate = None;
-        self.rejected = false;
-        self.confirmations = 0;
-    }
-
-    fn update_candidate(&mut self, lifted: Vec<Polynomial<Rationals>>) {
-        if self.candidate.as_ref() == Some(&lifted) {
-            self.confirmations += 1;
-            return;
-        }
-        self.candidate = Some(lifted);
-        self.rejected = false;
-        self.confirmations = 0;
-    }
-
-    fn finish_candidate(&mut self, input: &Input) -> Result<Progress, RunError> {
-        let held = self
-            .candidate
-            .as_ref()
-            .expect("the counter counts a held candidate");
-        // The clone is a second copy of the candidate, live next to the
-        // held one until the run ends.
-        let copy = basis_bytes(held);
-        self.charge(input, copy)?;
-        let candidate = held.clone();
-        match input.stop {
-            RationalStop::Unchanged { .. } => Ok(Progress::Stop(candidate, Established::Unchanged)),
-            // The tests ran on this candidate already and rejected it.
-            // Running them again would cost the same and observe the same.
-            RationalStop::ContainsInput { .. } if self.rejected => Ok(Progress::Continue),
-            RationalStop::ContainsInput { .. } => Ok(Progress::Test(candidate)),
-        }
     }
 
     /// The category with the most runs.
     ///
     /// A tie goes to the lexicographically smallest list of leading
     /// monomials, which makes the choice deterministic and nothing more.
-    fn prevalent(&self) -> Vec<Monomial> {
+    fn prevalent(&self) -> &[Monomial] {
         let mut best: Option<(&Vec<Monomial>, usize)> = None;
         for (category, &count) in &self.counts {
             match best {
@@ -536,7 +642,7 @@ impl State {
                 _ => best = Some((category, count)),
             }
         }
-        best.expect("a consumed run holds a category").0.clone()
+        best.expect("a consumed run holds a category").0
     }
 
     /// Build the accumulator again from the retained runs of the prevalent
@@ -544,20 +650,26 @@ impl State {
     fn rebuild(&mut self, input: &Input) -> Result<(), RunError> {
         let prevalent = self
             .prevalent
-            .clone()
+            .as_deref()
             .expect("a rebuild follows a prevalent category");
-        let mut accumulator = Accumulator::new(&prevalent);
-        let nvars = input.ring.nvars();
+        let limits = self.fold_limits(input);
+        let mut accumulator = Accumulator::new(prevalent.len(), &limits)?;
         for run in &self.retained {
-            if run.category == prevalent {
-                accumulator.fold(&run.basis, run.prime, &input.limits)?;
-                // The held accumulator is not dropped until the rebuild
-                // ends, so the scratch one is charged next to it.
-                self.charge(input, accumulator.heap_bytes(nvars))?;
+            if run.belongs_to(prevalent) {
+                accumulator.fold(&run.basis, run.prime, &limits)?;
             }
         }
         self.accumulator = Some(accumulator);
         Ok(())
+    }
+
+    fn fold_limits(&self, input: &Input) -> ComputeLimits {
+        // The fold charges the whole accumulator, including its old rows.
+        debug_assert!(self.accumulator.is_none());
+        ComputeLimits {
+            memory: self.residual(input),
+            ..input.limits.clone()
+        }
     }
 
     /// Lift every residue of the accumulator, or report that one of them
@@ -570,23 +682,32 @@ impl State {
             .accumulator
             .as_ref()
             .expect("a lift follows a folded run");
-        let modulus = accumulator.modulus();
+        let residual = self.residual(input);
         let nvars = input.ring.nvars();
+        let mut scratch = accumulator
+            .len()
+            .saturating_mul(size_of::<Polynomial<Rationals>>())
+            .saturating_add(reconstruct::scratch_bytes(accumulator.modulus()));
+        check_space(residual, scratch)?;
+        let bounds = reconstruct::Bounds::new(accumulator.modulus());
         let mut basis = Vec::with_capacity(accumulator.len());
-        // The held candidate is still live, so the basis this builds is
-        // charged as it grows.
-        let mut scratch = 0usize;
         for index in 0..accumulator.len() {
-            let mut terms: Vec<Term<Rationals>> = Vec::new();
-            for (mono, residue) in accumulator.residues(index) {
-                let Some(coeff) = reconstruct::reconstruct(residue, modulus, &input.limits)? else {
+            let residues = accumulator.residues(index);
+            scratch =
+                scratch.saturating_add(residues.len().saturating_mul(size_of::<Term<Rationals>>()));
+            check_space(residual, scratch)?;
+            let mut terms = Vec::with_capacity(residues.len());
+            for (mono, residue) in residues {
+                let Some(coeff) = reconstruct::reconstruct(residue, &bounds, &input.limits)? else {
                     return Ok(None);
                 };
-                if coeff.is_zero() {
-                    continue;
-                }
-                scratch = scratch.saturating_add(term_bytes(&coeff, nvars));
-                self.charge(input, scratch)?;
+                // Every stored monomial has a nonzero residue at some prime.
+                debug_assert!(!coeff.is_zero());
+                scratch = scratch
+                    .saturating_add(heap_exps_bytes(nvars))
+                    .saturating_add(limb_bytes(coeff.numer()))
+                    .saturating_add(limb_bytes(coeff.denom()));
+                check_space(residual, scratch)?;
                 terms.push(Term {
                     coeff,
                     mono: mono.clone(),
@@ -609,16 +730,24 @@ impl State {
     ///
     /// The count covers everything the driver keeps for the whole run: the
     /// rational generators, the cleared integer generators, every retained
-    /// modular basis with its category, the category table, the primes the
-    /// sequence found, the accumulator, and the held candidate.
+    /// modular basis, the category table, the primes the
+    /// sequence found, the accumulator, and the held candidate. It also
+    /// reserves the shares of unjoined prime runs during a wave.
     fn held(&self, input: &Input) -> usize {
         let nvars = input.ring.nvars();
-        let start = input.cleared_bytes.saturating_add(input.generators_bytes);
-        let retained = self.retained.iter().fold(start, |bytes, run| {
-            bytes
-                .saturating_add(run.bytes)
-                .saturating_add(category_bytes(&run.category, nvars))
-        });
+        let start = input
+            .cleared_bytes
+            .saturating_add(input.generators_bytes)
+            .saturating_add(self.retained.capacity().saturating_mul(size_of::<Run>()))
+            .saturating_add(
+                self.prevalent
+                    .as_ref()
+                    .map_or(0, |k| category_bytes(k, nvars)),
+            );
+        let retained = self
+            .retained
+            .iter()
+            .fold(start, |bytes, run| bytes.saturating_add(run.bytes));
         let counts = self.counts.keys().fold(0usize, |bytes, category| {
             bytes
                 .saturating_add(size_of::<(Vec<Monomial>, usize)>())
@@ -628,36 +757,30 @@ impl State {
             .accumulator
             .as_ref()
             .map_or(0, |accumulator| accumulator.heap_bytes(nvars));
-        let candidate = self.candidate.as_deref().map_or(0, basis_bytes);
+
         retained
             .saturating_add(counts)
             .saturating_add(self.sequence.heap_bytes())
             .saturating_add(accumulator)
-            .saturating_add(candidate)
+            .saturating_add(self.candidate_bytes())
+            .saturating_add(self.unjoined_bytes)
     }
 
-    /// Report why the run stops now, or `Ok(())` to carry on.
-    ///
-    /// `extra` is what the caller holds on top of the ledger: a scratch
-    /// value the driver is building next to the one it already keeps.
-    fn charge(&self, input: &Input, extra: usize) -> Result<(), RunError> {
-        if let Some(limit) = input.limits.memory
-            && self.held(input).saturating_add(extra) > limit
-        {
-            return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
-        }
-        Ok(())
+    fn candidate_bytes(&self) -> usize {
+        self.candidate
+            .as_ref()
+            .map_or(0, |c| polynomial_bytes(&c.basis, c.basis.capacity()))
     }
 
     /// The record of the run so far.
     fn lift(&self, established: Established) -> ModularLift {
         let folded = self.accumulator.as_ref().map_or(0, Accumulator::folded);
         ModularLift {
-            primes_consumed: self.consumed,
+            primes_consumed: self.retained.len(),
             primes_skipped: self.retained.last().map_or(0, |run| run.skipped_before),
             primes_folded: folded,
-            primes_discarded: self.consumed - folded,
-            confirming_primes: self.confirmations,
+            primes_discarded: self.retained.len() - folded,
+            confirming_primes: self.candidate.as_ref().map_or(0, |c| c.confirmations),
             modulus_bits: self
                 .accumulator
                 .as_ref()
@@ -665,6 +788,13 @@ impl State {
             established,
         }
     }
+}
+
+fn check_space(limit: Option<usize>, bytes: usize) -> Result<(), RunError> {
+    if limit.is_some_and(|cap| bytes > cap) {
+        return Err(RunError::Compute(ComputeError::MemoryLimitExceeded));
+    }
+    Ok(())
 }
 
 fn confirmations(stop: RationalStop) -> usize {
@@ -686,7 +816,7 @@ fn join_run(
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
         None => {
             *on_this_thread = true;
-            run_one(input, prime, limits)
+            run_one(input, prime, limits, Layout::Cold)
         }
     }
 }
@@ -698,19 +828,10 @@ fn category_bytes(category: &[Monomial], nvars: usize) -> usize {
         .saturating_mul(size_of::<Monomial>().saturating_add(heap_exps_bytes(nvars)))
 }
 
-/// The bytes one lifted basis holds.
-fn basis_bytes(basis: &[Polynomial<Rationals>]) -> usize {
-    basis.iter().fold(0usize, |bytes, element| {
-        bytes.saturating_add(element.heap_bytes())
-    })
-}
-
-/// The bytes one lifted term holds.
-fn term_bytes(coeff: &num_rational::BigRational, nvars: usize) -> usize {
-    size_of::<Term<Rationals>>()
-        .saturating_add(heap_exps_bytes(nvars))
-        .saturating_add(limb_bytes(coeff.numer()))
-        .saturating_add(limb_bytes(coeff.denom()))
+enum Layout<'a> {
+    Learn(&'a mut Option<f4::Plan>),
+    Apply(&'a f4::Plan),
+    Cold,
 }
 
 /// Compute the basis of the images of the generators modulo `prime`.
@@ -718,15 +839,25 @@ fn run_one(
     input: &Input,
     prime: u64,
     limits: &ComputeLimits,
+    layout: Layout,
 ) -> Result<Vec<Polynomial<PrimeField>>, RunError> {
+    let local = limits
+        .after_reserving(input.image_bytes)
+        .ok_or(RunError::Compute(ComputeError::MemoryLimitExceeded))?;
+    let limits = &local;
     let ring = PolynomialRing::prime_field(prime, input.ring.variables())
         .expect("a prime of the sequence is a ring modulus");
-    let mut generators: Vec<Polynomial<PrimeField>> = Vec::with_capacity(input.cleared.len());
-    for cleared in &input.cleared {
-        if let Some(stop) = limits.stop() {
-            return Err(stop);
+    let (generators, full_support) = ClearedPolynomial::images(&input.cleared, &ring, limits)?;
+    if full_support && input.backend == Backend::F4 && limits.memory.is_none() {
+        match layout {
+            Layout::Learn(slot) => {
+                let (basis, plan) = f4::learn(&ring, &generators, limits)?;
+                *slot = Some(plan);
+                return Ok(basis);
+            }
+            Layout::Apply(plan) => return f4::apply(&ring, &generators, limits, plan),
+            Layout::Cold => (),
         }
-        generators.push(cleared.image(&ring));
     }
     let options = ComputeOptions::new().backend(input.backend);
     compute::groebner_basis_with_limits(&ring, &generators, &options, limits)
@@ -742,4 +873,208 @@ pub(crate) fn usable(prime: u64, cleared: &[ClearedPolynomial]) -> bool {
         Some(coeff) => residue(coeff, prime) != 0,
         None => true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vanishing_tail_neither_records_nor_reuses_a_layout() {
+        let ring = PolynomialRing::rationals(["x", "y"]).unwrap();
+        let generators = [
+            ring.parse_polynomial("x^2 + 5*y").unwrap(),
+            ring.parse_polynomial("x*y + 1").unwrap(),
+        ];
+        let options = RationalOptions::new().compute(ComputeOptions::new().threads(1));
+        let limits = ComputeLimits::of(&options.compute);
+        let input = Input::new(&ring, &generators, &options, &limits).unwrap();
+        let mut plan = None;
+        let cold = run_one(&input, 5, &limits, Layout::Learn(&mut plan)).unwrap();
+        assert!(plan.is_none());
+        run_one(&input, 7, &limits, Layout::Learn(&mut plan)).unwrap();
+        let retried = run_one(&input, 5, &limits, Layout::Apply(&plan.unwrap())).unwrap();
+        assert_eq!(retried, cold);
+    }
+
+    #[test]
+    fn a_category_that_regains_the_lead_reuses_all_its_votes() {
+        let mut sequence = Sequence::new();
+        let mut next = || {
+            sequence
+                .next_prime(&ComputeLimits::default())
+                .unwrap()
+                .unwrap()
+        };
+        let [_, _, p, q] = std::array::from_fn(|_| next());
+        let ring = PolynomialRing::rationals(["x", "y"]).unwrap();
+        // At p and q the generators coincide. That category wins the tie
+        // after four runs. The fifth restores the original category.
+        let generators = [
+            ring.parse_polynomial("x + y").unwrap(),
+            ring.parse_polynomial(&format!("x + {}*y", p * q + 1))
+                .unwrap(),
+        ];
+        let options = RationalOptions::new().compute(ComputeOptions::new().threads(1));
+        let result = groebner_basis(&ring, &generators, &options).unwrap();
+        assert_eq!(result.lift.primes_consumed, 7);
+        assert_eq!(result.lift.primes_folded, 5);
+        assert_eq!(result.lift.primes_discarded, 2);
+        assert_eq!(
+            result.basis,
+            [ring.generator(0).unwrap(), ring.generator(1).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_fold_retries_with_the_shares_released() {
+        let ring = PolynomialRing::rationals(["x"]).unwrap();
+        let generators = [ring.parse_polynomial("x - 1").unwrap()];
+        let options = RationalOptions::new().compute(
+            ComputeOptions::new()
+                .backend(Backend::Classic)
+                .threads(2)
+                .memory_limit(usize::MAX),
+        );
+        let limits = ComputeLimits::of(&options.compute);
+        let mut input = Input::new(&ring, &generators, &options, &limits).unwrap();
+        let mut probe = State::new();
+        let primes = probe.next_primes(&input).unwrap();
+        let start = probe.held(&input);
+        let basis = run_one(&input, primes[0].value, &limits, Layout::Cold).unwrap();
+        probe.consume(&input, primes[0], basis).unwrap();
+
+        let share = probe.held(&input) - start - 1;
+        let worker_limits = ComputeLimits {
+            memory: Some(share),
+            ..limits
+        };
+        run_one(&input, primes[0].value, &worker_limits, Layout::Cold).unwrap();
+        input.limits.memory = Some(start + 2 * share);
+
+        let mut state = State::new();
+        assert!(matches!(state.wave(&input).unwrap(), Progress::Continue));
+        assert_eq!(state.retained.len(), 1);
+        assert_eq!(state.accumulator.unwrap().folded(), 1);
+        assert_eq!(state.unjoined_bytes, 0);
+    }
+
+    fn rational_candidate(text: &str) -> Candidate {
+        let ring = PolynomialRing::rationals(["x", "y"]).expect("the variables are valid");
+        Candidate {
+            basis: vec![ring.parse_polynomial(text).expect("the polynomial parses")],
+            confirmations: 0,
+            rejected: false,
+        }
+    }
+
+    fn prime_run(prime: u64, text: &str) -> Run {
+        let ring = PolynomialRing::prime_field(prime, ["x", "y"]).expect("the modulus is prime");
+        let basis = vec![ring.parse_polynomial(text).expect("the polynomial parses")];
+        Run {
+            prime,
+            skipped_before: 0,
+            bytes: 0,
+            basis,
+        }
+    }
+
+    #[test]
+    fn agreement_accepts_a_reduced_fraction_at_a_new_prime() {
+        let candidate = rational_candidate("x - 1/2");
+        let run = prime_run(7, "x - 4");
+        assert!(
+            candidate
+                .agrees(&run, &ComputeLimits::default())
+                .expect("the check is not limited")
+        );
+    }
+
+    #[test]
+    fn agreement_rejects_a_term_that_drops_at_a_new_prime() {
+        let candidate = rational_candidate("x + 7*y");
+        let run = prime_run(7, "x");
+        assert!(
+            !candidate
+                .agrees(&run, &ComputeLimits::default())
+                .expect("the check is not limited")
+        );
+    }
+
+    #[test]
+    fn agreement_rejects_a_denominator_that_is_not_a_unit() {
+        let candidate = rational_candidate("x + 1/7*y");
+        let run = prime_run(7, "x + y");
+        assert!(
+            !candidate
+                .agrees(&run, &ComputeLimits::default())
+                .expect("the check is not limited")
+        );
+    }
+
+    #[test]
+    fn a_rejected_candidate_recovers_from_the_retained_runs() {
+        let ring = PolynomialRing::rationals(["x"]).unwrap();
+        let generators = [ring.parse_polynomial("x - 1").unwrap()];
+        let options = RationalOptions::new()
+            .compute(ComputeOptions::new().threads(1))
+            .stop(RationalStop::ContainsInput {
+                extra: std::num::NonZeroUsize::MIN,
+            });
+        let limits = ComputeLimits::of(&options.compute);
+        let input = Input::new(&ring, &generators, &options, &limits).unwrap();
+        let mut state = State::new();
+        state.wave(&input).unwrap();
+        state.wave(&input).unwrap();
+        assert!(matches!(state.wave(&input).unwrap(), Progress::Ready));
+
+        // T1 must reject (x) for the input (x - 1).
+        state.candidate.as_mut().unwrap().basis[0] = ring.parse_polynomial("x").unwrap();
+        assert!(state.finish(&input).unwrap().is_none());
+        assert!(state.candidate.as_ref().unwrap().rejected);
+        assert!(state.accumulator.is_none());
+
+        state.wave(&input).unwrap();
+        let accumulator = state.accumulator.as_ref().unwrap();
+        assert_eq!(accumulator.folded(), state.retained.len());
+        assert_eq!(state.candidate.as_ref().unwrap().basis, generators);
+        assert!(!state.candidate.as_ref().unwrap().rejected);
+    }
+
+    #[test]
+    fn reused_candidates_match_full_reconstruction() {
+        let ring = PolynomialRing::rationals(["x"]).expect("the variable is valid");
+        let generators = vec![
+            ring.parse_polynomial("x - 1/2")
+                .expect("the polynomial parses"),
+        ];
+        let options = RationalOptions::new()
+            .compute(ComputeOptions::new().backend(Backend::Classic).threads(1));
+        let limits = ComputeLimits::of(&options.compute);
+        let input = Input::new(&ring, &generators, &options, &limits).expect("the input fits");
+        let mut state = State::new();
+
+        for index in 0..4 {
+            let prime = state
+                .next_primes(&input)
+                .expect("the prime search is not limited")
+                .pop()
+                .expect("the sequence has four primes");
+            let basis = run_one(&input, prime.value, &input.limits, Layout::Cold)
+                .expect("the run succeeds");
+            state
+                .consume(&input, prime, basis)
+                .expect("the state accepts the run");
+            if index >= 1 {
+                let candidate = state.candidate.as_ref().expect("two runs produce a lift");
+                let reconstructed = state
+                    .lift_candidate(&input)
+                    .expect("reconstruction is not limited")
+                    .expect("the candidate lifts");
+                assert_eq!(&candidate.basis, &reconstructed);
+                assert_eq!(candidate.confirmations, index - 1);
+            }
+        }
+        assert_eq!(state.lift(Established::Unchanged).confirming_primes, 2);
+    }
 }

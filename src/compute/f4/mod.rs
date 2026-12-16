@@ -11,17 +11,13 @@
 //! width on [`F4Error::LaneOverflow`] (design section 2.3). The monomial
 //! order is grevlex, sealed.
 
-// The interfaces of design section 9 are frozen, so every module carries
-// the whole API the later chunks compile against, not only what the run
-// loop calls today.
-#![allow(dead_code)]
-
 pub(crate) mod basis;
 pub(crate) mod field;
 pub(crate) mod kernel;
 pub(crate) mod matrix;
 pub(crate) mod monomial;
 pub(crate) mod pairs;
+mod schedule;
 pub(crate) mod symbolic;
 pub(crate) mod trace;
 
@@ -30,15 +26,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use basis::{Basis, BasisPoly, InputPoly};
-use field::{FieldOps, Small31};
+use field::Small31;
 use matrix::{Batch, Workspace};
 use monomial::{Lanes, Lanes8, Lanes16, Lanes32, MAX_EXPONENT, MonomialId, MonomialTable};
-use pairs::{PairCounters, PairSet, SelectOptions};
-use symbolic::{Strategy, Symbolic};
+use pairs::{PairCounters, PairSet};
+pub(crate) use schedule::Plan;
+use schedule::Schedule;
+use symbolic::RawRow;
 use trace::{BatchRow, BatchRows, Insertion, NoTrace, Returned, RowId, Trace};
 
 use super::{ComputeError, ComputeLimits, DEGREE_LIMIT, RunError};
-use crate::poly::{Exps, Monomial, Polynomial, Term};
+use crate::poly::{Exps, Monomial, Polynomial, Term, heap_exps_bytes};
 use crate::ring::PolynomialRing;
 use crate::ring::field::Felt;
 
@@ -61,8 +59,15 @@ pub(crate) enum F4Error {
     ExponentOverflow,
     /// A table reached `u32::MAX - 1` monomials.
     TableFull,
+    /// The batch has no free row index.
+    IndexLimit,
     /// The cancellation flag of the run was set.
     Cancelled,
+}
+
+fn reserve<T>(v: &mut Vec<T>, extra: usize) -> Result<(), F4Error> {
+    v.try_reserve(extra)
+        .map_err(|_| F4Error::MemoryLimitExceeded)
 }
 
 /// The number of items one loop takes between two reads of the clock.
@@ -156,23 +161,6 @@ impl Deadline {
     }
 }
 
-/// The internal settings of one F4 run.
-///
-/// None of these is public (design open decision 7). `max_batch_pairs`
-/// defaults to no cap, and the strategy defaults are the M1 baseline of
-/// design section 3.5.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct F4Options {
-    /// The largest number of pairs one batch takes, or `None` for no cap.
-    pub(crate) max_batch_pairs: Option<usize>,
-    /// The reducer and upper-row choices of symbolic preprocessing.
-    pub(crate) strategy: Strategy,
-    /// The thread count the caller asked for, or `None` for the rayon
-    /// global pool. A count of 1 keeps every row of a batch on the calling
-    /// thread.
-    pub(crate) threads: Option<usize>,
-}
-
 /// What one run did, for the benchmark harness and the tests.
 ///
 /// The counters are a report, never an input to a decision. Design section
@@ -202,6 +190,9 @@ pub(crate) struct RunCounters {
     pub(crate) pairs: PairCounters,
     /// The pool the run computed in, or `None` for the rayon global pool.
     pub(crate) threads: Option<usize>,
+    /// The pair batches restored from a learned layout.
+    #[cfg(test)]
+    pub(crate) replayed_batches: u64,
 }
 
 /// Compute the reduced Gröbner basis with the F4 engine.
@@ -226,6 +217,45 @@ pub(crate) fn solve(
     solve_recorded(ring, generators, limits, &mut NoTrace)
 }
 
+/// Learn the symbolic layouts of one prime in a rational run.
+pub(crate) fn learn(
+    ring: &PolynomialRing,
+    generators: &[Polynomial],
+    limits: &ComputeLimits,
+) -> Result<(Vec<Polynomial>, Plan), RunError> {
+    let mut plan = Plan::default();
+    let attempt = dispatch(
+        ring,
+        generators,
+        limits,
+        &mut NoTrace,
+        Schedule::learn(&mut plan),
+    );
+    if matches!(attempt, Err(F4Error::MemoryLimitExceeded)) {
+        drop(plan);
+        return solve(ring, generators, limits).map(|(basis, _)| (basis, Plan::default()));
+    }
+    attempt.map(|(basis, _)| (basis, plan)).map_err(report)
+}
+
+/// Apply layouts only to images of the same inputs with unchanged supports.
+pub(crate) fn apply(
+    ring: &PolynomialRing,
+    generators: &[Polynomial],
+    limits: &ComputeLimits,
+    plan: &Plan,
+) -> Result<Vec<Polynomial>, RunError> {
+    dispatch(
+        ring,
+        generators,
+        limits,
+        &mut NoTrace,
+        Schedule::apply(plan),
+    )
+    .map(|(basis, _)| basis)
+    .map_err(report)
+}
+
 /// Compute the basis and report every operation to `trace`.
 ///
 /// A run that records stays on the calling thread and builds no pool,
@@ -244,10 +274,7 @@ pub(crate) fn solve_recorded<T: Trace + Send>(
     limits: &ComputeLimits,
     trace: &mut T,
 ) -> Result<(Vec<Polynomial>, RunCounters), RunError> {
-    let mut f4 = F4Options {
-        threads: limits.threads,
-        ..F4Options::default()
-    };
+    let mut limits = limits.clone();
     if !T::RECORDS
         && let Some(count) = limits.threads
         && count > 1
@@ -255,16 +282,17 @@ pub(crate) fn solve_recorded<T: Trace + Send>(
         match rayon::ThreadPoolBuilder::new().num_threads(count).build() {
             Ok(pool) => {
                 let (basis, mut counters) = pool
-                    .install(|| dispatch(ring, generators, &f4, limits, trace))
+                    .install(|| dispatch(ring, generators, &limits, trace, Schedule::Off))
                     .map_err(report)?;
                 counters.threads = Some(count);
                 return Ok((basis, counters));
             }
-            Err(_) => f4.threads = Some(1),
+            Err(_) => limits.threads = Some(1),
         }
     }
-    let (basis, mut counters) = dispatch(ring, generators, &f4, limits, trace).map_err(report)?;
-    counters.threads = if T::RECORDS { Some(1) } else { f4.threads };
+    let (basis, mut counters) =
+        dispatch(ring, generators, &limits, trace, Schedule::Off).map_err(report)?;
+    counters.threads = if T::RECORDS { Some(1) } else { limits.threads };
     Ok((basis, counters))
 }
 
@@ -277,6 +305,7 @@ fn report(error: F4Error) -> RunError {
             limit: DEGREE_LIMIT,
         },
         F4Error::TableFull => ComputeError::TableFull,
+        F4Error::IndexLimit => ComputeError::IndexLimit,
         // The run loop catches this one and starts again at the next
         // width, so it reaches here only from the widest width, where no
         // width is left to hold the value.
@@ -330,24 +359,33 @@ impl Width {
 fn dispatch<T: Trace>(
     ring: &PolynomialRing,
     generators: &[Polynomial],
-    options: &F4Options,
     limits: &ComputeLimits,
     trace: &mut T,
+    mut schedule: Schedule<'_>,
 ) -> Result<(Vec<Polynomial>, RunCounters), F4Error> {
     // A public exponent is a u16, so it is at most MAX_EXPONENT and the
     // widest packing holds every input this crate builds.
-    let max_exponent = max_exponent(generators);
+    let mut clock = Deadline::of(limits);
+    clock.check()?;
+    let max_exponent = max_exponent(generators, &mut clock)?;
+    let setup = RunSetup {
+        nvars: ring.nvars(),
+        max_exponent,
+        limits,
+    };
     debug_assert!(max_exponent <= MAX_EXPONENT, "an exponent came from a u16");
     let mut width = Width::for_exponent(max_exponent);
     let mut restarts = 0;
     loop {
         let attempt = match width {
-            Width::W8 => start::<Lanes8, T>(ring, generators, options, limits, max_exponent, trace),
+            Width::W8 => {
+                start::<Lanes8, T>(ring, generators, setup, trace, &mut schedule, &mut clock)
+            }
             Width::W16 => {
-                start::<Lanes16, T>(ring, generators, options, limits, max_exponent, trace)
+                start::<Lanes16, T>(ring, generators, setup, trace, &mut schedule, &mut clock)
             }
             Width::W32 => {
-                start::<Lanes32, T>(ring, generators, options, limits, max_exponent, trace)
+                start::<Lanes32, T>(ring, generators, setup, trace, &mut schedule, &mut clock)
             }
         };
         match attempt {
@@ -359,6 +397,7 @@ fn dispatch<T: Trace>(
                     // discards with the rest of its state (contract
                     // section 9.2).
                     trace.restart();
+                    schedule = Schedule::Off;
                 }
                 // The widest packing holds every exponent the public
                 // contract allows, so a lane overflow there says the value
@@ -366,10 +405,10 @@ fn dispatch<T: Trace>(
                 None => return Err(F4Error::ExponentOverflow),
             },
             other => {
-                return other.map(|(basis, mut counters)| {
-                    counters.lane_restarts = restarts;
-                    (basis, counters)
-                });
+                let (basis, mut counters) = other?;
+                clock.check()?;
+                counters.lane_restarts = restarts;
+                return Ok((basis, counters));
             }
         }
     }
@@ -379,39 +418,13 @@ fn dispatch<T: Trace>(
 fn start<L: Lanes, T: Trace>(
     ring: &PolynomialRing,
     generators: &[Polynomial],
-    options: &F4Options,
-    limits: &ComputeLimits,
-    max_exponent: u32,
+    setup: RunSetup<'_>,
     trace: &mut T,
+    schedule: &mut Schedule<'_>,
+    clock: &mut Deadline,
 ) -> Result<(Vec<Polynomial>, RunCounters), F4Error> {
-    // The ring caps the modulus at 2^31 - 1, so the kernel takes it.
-    let p = ring.modulus() as u32;
-    let field = Small31::new(p);
-    run::<L, _, _>(
-        ring,
-        generators,
-        &field,
-        options,
-        limits,
-        max_exponent,
-        trace,
-    )
-}
-
-/// One run at one lane width, with one field kernel (design section 3.2).
-fn run<L: Lanes, F: FieldOps<Coeff = u32> + Sync, T: Trace>(
-    ring: &PolynomialRing,
-    generators: &[Polynomial],
-    field: &F,
-    options: &F4Options,
-    limits: &ComputeLimits,
-    max_exponent: u32,
-    trace: &mut T,
-) -> Result<(Vec<Polynomial>, RunCounters), F4Error> {
-    let nvars = ring.nvars();
-    let mut clock = Deadline::of(limits);
+    let field = &Small31::new(ring.modulus() as u32);
     clock.check()?;
-
     if generators.is_empty() {
         if T::RECORDS {
             trace.returned(&[]);
@@ -419,19 +432,10 @@ fn run<L: Lanes, F: FieldOps<Coeff = u32> + Sync, T: Trace>(
         return Ok((Vec::new(), RunCounters::default()));
     }
 
-    let mut state = F4State::<L>::new(
-        generators,
-        field,
-        RunSetup {
-            nvars,
-            max_exponent,
-            limits,
-        },
-        trace,
-        &mut clock,
-    )?;
-    state.process_batches(field, options, limits, trace, &mut clock)?;
-    state.finish(ring, field, options, limits, trace, &mut clock)
+    let mut state = F4State::<L>::new(generators, field, setup, trace, clock)?;
+    schedule.seed(&state.basis, clock)?;
+    state.process_batches(field, setup.limits, trace, schedule, clock)?;
+    state.finish(ring, field, setup.limits, trace, clock)
 }
 
 struct F4State<L: Lanes> {
@@ -442,13 +446,11 @@ struct F4State<L: Lanes> {
     batch: Batch,
     ws: Workspace,
     counters: RunCounters,
-    monos: Vec<MonomialId>,
-    coeffs: Vec<u32>,
     report: Report,
-    seed_unit: bool,
     nvars: usize,
 }
 
+#[derive(Clone, Copy)]
 struct RunSetup<'a> {
     nvars: usize,
     max_exponent: u32,
@@ -456,16 +458,16 @@ struct RunSetup<'a> {
 }
 
 impl<L: Lanes> F4State<L> {
-    fn new<F: FieldOps<Coeff = u32>, T: Trace>(
+    fn new<T: Trace>(
         generators: &[Polynomial],
-        field: &F,
+        field: &Small31,
         setup: RunSetup<'_>,
-        trace: &T,
+        trace: &mut T,
         clock: &mut Deadline,
     ) -> Result<Self, F4Error> {
         let mut table = MonomialTable::<L>::with_max_exponent(setup.nvars, setup.max_exponent)
             .with_limit(setup.limits.memory);
-        let inputs = intern_generators(generators, &mut table)?;
+        let inputs = intern_generators(generators, &mut table, clock)?;
         let mut state = F4State {
             basis: Basis::new(table),
             update_ws: MonomialTable::<L>::with_max_exponent(setup.nvars, setup.max_exponent)
@@ -476,127 +478,145 @@ impl<L: Lanes> F4State<L> {
             batch: Batch::default(),
             ws: Workspace::default(),
             counters: RunCounters::default(),
-            monos: Vec::new(),
-            coeffs: Vec::new(),
             report: Report::default(),
-            seed_unit: false,
             nvars: setup.nvars,
         };
         state
             .basis
             .seed(field, inputs, &mut state.pairs, &mut state.update_ws, clock)?;
-        state.seed_unit = state.basis.is_unit();
+        if T::RECORDS {
+            trace.seeded(state.basis.seeded_sources());
+        }
         state.check_memory(setup.limits.memory, trace)?;
         Ok(state)
     }
 
     fn check_memory<T: Trace>(&self, memory: Option<usize>, trace: &T) -> Result<(), F4Error> {
-        check_memory(
-            held_bytes(
-                &self.basis,
-                &self.pairs,
-                &self.update_ws,
-                &self.sym_table,
-                &self.batch,
-                &self.ws,
-                trace,
-            ),
-            memory,
-        )
+        self.remaining_memory(memory, trace).map(drop)
     }
 
-    fn process_batches<F, T>(
+    fn remaining_memory<T: Trace>(
+        &self,
+        memory: Option<usize>,
+        trace: &T,
+    ) -> Result<Option<usize>, F4Error> {
+        memory
+            .map(|limit| {
+                let held = self.fixed_bytes(trace).saturating_add(self.ws.bytes());
+                limit.checked_sub(held).ok_or(F4Error::MemoryLimitExceeded)
+            })
+            .transpose()
+    }
+
+    fn process_batches<T: Trace>(
         &mut self,
-        field: &F,
-        options: &F4Options,
+        field: &Small31,
         limits: &ComputeLimits,
         trace: &mut T,
+        schedule: &mut Schedule<'_>,
         clock: &mut Deadline,
-    ) -> Result<(), F4Error>
-    where
-        F: FieldOps<Coeff = u32> + Sync,
-        T: Trace,
-    {
-        let select = SelectOptions {
-            max_batch_pairs: options.max_batch_pairs,
-        };
+    ) -> Result<(), F4Error> {
         while !self.basis.is_unit() {
             clock.check()?;
-            let Some(selected) = self.pairs.take_lowest_degree(self.basis.table(), &select) else {
+            let Some(selected) = self.pairs.take_lowest_degree(self.basis.table()) else {
                 break;
             };
-            self.process_batch(selected, field, options, limits, trace, clock)?;
+            self.process_batch(selected, field, limits, trace, schedule, clock)?;
         }
         Ok(())
     }
 
-    fn process_batch<F, T>(
+    fn process_batch<T: Trace>(
         &mut self,
-        selected: Vec<pairs::Pair>,
-        field: &F,
-        options: &F4Options,
+        mut selected: Vec<pairs::Pair>,
+        field: &Small31,
+        limits: &ComputeLimits,
+        trace: &mut T,
+        schedule: &mut Schedule<'_>,
+        clock: &mut Deadline,
+    ) -> Result<(), F4Error> {
+        let reduction = loop {
+            let prepared = self
+                .prepare_batch::<T>(&selected, schedule, clock)
+                .and_then(|()| self.check_memory(limits.memory, trace));
+            match prepared {
+                Err(F4Error::MemoryLimitExceeded) => {
+                    *schedule = Schedule::Off;
+                    self.retry_batch(&mut selected)?;
+                    continue;
+                }
+                result => result?,
+            }
+            // Until insertion only a trace can retain the effects of reduction.
+            match self.reduce_batch(field, limits, trace, clock) {
+                Err(F4Error::MemoryLimitExceeded) if !T::RECORDS => {
+                    *schedule = Schedule::Off;
+                    self.retry_batch(&mut selected)?;
+                }
+                result => break result?,
+            }
+        };
+        self.count_batch();
+        self.counters.zero_rows += u64::from(reduction.zero_rows);
+        self.counters.new_pivots += u64::from(reduction.new_pivots);
+        self.insert_pivots(trace, clock)?;
+        schedule.reduced(&self.batch, &self.sym_table, clock)?;
+        self.check_memory(limits.memory, trace)
+    }
+
+    fn prepare_batch<T: Trace>(
+        &mut self,
+        selected: &[pairs::Pair],
+        schedule: &mut Schedule<'_>,
+        clock: &mut Deadline,
+    ) -> Result<(), F4Error> {
+        if schedule.restore(&mut self.batch, &mut self.sym_table, clock)? {
+            #[cfg(test)]
+            {
+                self.counters.replayed_batches += 1;
+            }
+            return Ok(());
+        }
+        self.build_matrix::<T>(selected, clock)
+    }
+
+    fn reduce_batch<T: Trace>(
+        &mut self,
+        field: &Small31,
         limits: &ComputeLimits,
         trace: &mut T,
         clock: &mut Deadline,
-    ) -> Result<(), F4Error>
-    where
-        F: FieldOps<Coeff = u32> + Sync,
-        T: Trace,
-    {
-        self.build_batch(selected, options, limits, trace, clock)?;
-        self.count_batch();
+    ) -> Result<kernel::Reduction, F4Error> {
         if T::RECORDS {
             self.report.send_rows(self.nvars, trace);
         }
+        let workspace_limit = limits
+            .memory
+            .map(|limit| limit.saturating_sub(self.fixed_bytes(trace)));
         let mut context = kernel::ReductionContext::new(
             &self.basis,
             field,
             trace,
             clock,
-            limits.memory,
-            options.threads,
+            workspace_limit,
+            limits.threads,
         );
         let reduction = kernel::reduce(&mut self.batch, &mut self.ws, &mut context)?;
-        self.counters.zero_rows += u64::from(reduction.zero_rows);
-        self.counters.new_pivots += u64::from(reduction.new_pivots);
-        self.insert_pivots(field, trace, clock)?;
-        self.check_memory(limits.memory, trace)
-    }
-
-    fn build_batch<T: Trace>(
-        &mut self,
-        mut selected: Vec<pairs::Pair>,
-        options: &F4Options,
-        limits: &ComputeLimits,
-        trace: &T,
-        clock: &mut Deadline,
-    ) -> Result<(), F4Error> {
-        loop {
-            self.build_matrix::<T>(&selected, options, clock)?;
-            if within(self.memory_bytes(trace), limits.memory) {
-                return Ok(());
-            }
-            self.retry_batch(&mut selected)?;
-        }
+        self.check_memory(limits.memory, trace)?;
+        Ok(reduction)
     }
 
     fn build_matrix<T: Trace>(
         &mut self,
         selected: &[pairs::Pair],
-        options: &F4Options,
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
         self.sym_table.clear();
-        let mut sym = symbolic::preprocess(
-            selected,
-            &self.basis,
-            &mut self.sym_table,
-            &options.strategy,
-            clock,
-        )?;
-        matrix::build(&mut sym, &self.basis, &mut self.batch, &mut self.ws, clock)?;
+        let sym = symbolic::preprocess(selected, &self.basis, &mut self.sym_table, clock)?;
+        let rows = matrix::build(sym, &self.basis, &mut self.batch, &mut self.ws, clock)?;
         if T::RECORDS {
-            self.report.collect_rows(&sym, &self.batch);
+            self.report
+                .collect_rows(&rows, &self.sym_table, &self.batch);
         }
         Ok(())
     }
@@ -616,16 +636,15 @@ impl<L: Lanes> F4State<L> {
         Ok(())
     }
 
-    fn memory_bytes<T: Trace>(&self, trace: &T) -> usize {
-        held_bytes(
-            &self.basis,
-            &self.pairs,
-            &self.update_ws,
-            &self.sym_table,
-            &self.batch,
-            &self.ws,
-            trace,
-        )
+    // Only the workspace grows during projection. Recorded runs never project.
+    fn fixed_bytes<T: Trace>(&self, trace: &T) -> usize {
+        self.basis
+            .memory_bytes()
+            .saturating_add(self.pairs.memory_bytes())
+            .saturating_add(self.update_ws.memory_bytes())
+            .saturating_add(self.sym_table.memory_bytes())
+            .saturating_add(self.batch.bytes())
+            .saturating_add(trace.held_bytes())
     }
 
     fn count_batch(&mut self) {
@@ -636,69 +655,64 @@ impl<L: Lanes> F4State<L> {
         self.counters.matrix_nonzeros += nonzeros(&self.batch);
     }
 
-    fn insert_pivots<F: FieldOps<Coeff = u32>, T: Trace>(
+    fn insert_pivots<T: Trace>(
         &mut self,
-        field: &F,
         trace: &mut T,
         clock: &mut Deadline,
     ) -> Result<(), F4Error> {
-        let fresh = self.adopt_pivots(field)?;
-        let slots = self.batch.npiv() + self.batch.new_pivots().len() as u32;
-        self.basis.insert_batch(
-            fresh,
-            &mut self.pairs,
-            &mut self.update_ws,
-            clock,
-            T::RECORDS.then_some(&mut self.report.assigned),
-        )?;
+        let first = self.basis.len() as u32;
+        // Pair generation must precede retirement, even between pivots
+        // of the same batch. Their leads can divide one another.
+        for poly in self.adopt_pivots(clock)? {
+            self.basis
+                .insert(poly, &mut self.pairs, &mut self.update_ws, clock)?;
+            if self.basis.is_unit() {
+                break;
+            }
+        }
         if T::RECORDS {
-            self.report.send_insertions(slots, trace);
+            self.report
+                .send_insertions(&self.batch, first..self.basis.len() as u32, trace);
         }
         Ok(())
     }
 
-    fn adopt_pivots<F: FieldOps<Coeff = u32>>(
-        &mut self,
-        field: &F,
-    ) -> Result<Vec<BasisPoly>, F4Error> {
+    fn adopt_pivots(&mut self, clock: &mut Deadline) -> Result<Vec<BasisPoly>, F4Error> {
         let mut fresh = Vec::new();
-        basis::reserve(&mut fresh, self.batch.new_pivots().len())?;
+        reserve(&mut fresh, self.batch.new_pivots().len())?;
+        // New pivots descend by leading monomial. Insertion starts at the smallest.
         for row in self.batch.new_pivots().iter().rev() {
-            self.monos.clear();
-            self.coeffs.clear();
-            let cols = self.batch.row_columns(row);
-            self.monos
-                .extend(cols.iter().map(|&col| self.batch.column(col)));
-            let (values, _) = self.batch.row_coeffs(row, &self.basis);
-            self.coeffs.extend_from_slice(values);
-            fresh.push(
-                self.basis
-                    .adopt_row(&self.sym_table, &self.monos, &self.coeffs, field)?,
-            );
+            let columns = self.batch.row_columns(row);
+            let monos = self.basis.adopt_monomials(
+                &self.sym_table,
+                columns.iter().map(|&col| self.batch.column(col)),
+            )?;
+            let coeffs = matrix::copy(self.batch.row_coeffs(row, &self.basis), clock)?;
+            fresh.push(BasisPoly { monos, coeffs });
         }
+        debug_assert!(
+            fresh
+                .windows(2)
+                .all(|p| self.basis.table().cmp(p[0].lead(), p[1].lead()).is_lt())
+        );
         Ok(fresh)
     }
 
-    fn finish<F, T>(
+    fn finish<T: Trace>(
         mut self,
         ring: &PolynomialRing,
-        field: &F,
-        options: &F4Options,
+        field: &Small31,
         limits: &ComputeLimits,
         trace: &mut T,
         clock: &mut Deadline,
-    ) -> Result<(Vec<Polynomial>, RunCounters), F4Error>
-    where
-        F: FieldOps<Coeff = u32>,
-        T: Trace,
-    {
+    ) -> Result<(Vec<Polynomial>, RunCounters), F4Error> {
         self.counters.pairs = self.pairs.counters();
         self.counters.basis_monomials = self.basis.table().len();
-        self.check_memory(limits.memory, trace)?;
-        if let Some(basis) = self.terminal_basis(ring, trace) {
+        let room = self.remaining_memory(limits.memory, trace)?;
+        if let Some(basis) = self.terminal_basis(ring, trace, room)? {
             return Ok((basis, self.counters));
         }
-        let basis = self.interreduce(ring, field, options, limits, trace, clock)?;
+        let basis = self.interreduce(ring, field, limits, trace, clock)?;
         Ok((basis, self.counters))
     }
 
@@ -706,37 +720,36 @@ impl<L: Lanes> F4State<L> {
         &self,
         ring: &PolynomialRing,
         trace: &mut T,
-    ) -> Option<Vec<Polynomial>> {
+        room: Option<usize>,
+    ) -> Result<Option<Vec<Polynomial>>, F4Error> {
         if self.basis.is_unit() {
+            check_memory(room, || {
+                size_of::<Polynomial>() + size_of::<Term>() + heap_exps_bytes(ring.nvars())
+            })?;
             if T::RECORDS {
-                trace.returned(&[unit_element(&self.basis, &self.batch, self.seed_unit)]);
+                trace.returned(&[unit_element(&self.basis, &self.batch)]);
             }
-            return Some(vec![ring.one()]);
+            return Ok(Some(vec![ring.one()]));
         }
         if self.basis.live().is_empty() {
             if T::RECORDS {
                 trace.returned(&[]);
             }
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        None
+        Ok(None)
     }
 
-    fn interreduce<F, T>(
+    fn interreduce<T: Trace>(
         &mut self,
         ring: &PolynomialRing,
-        field: &F,
-        options: &F4Options,
+        field: &Small31,
         limits: &ComputeLimits,
         trace: &mut T,
         clock: &mut Deadline,
-    ) -> Result<Vec<Polynomial>, F4Error>
-    where
-        F: FieldOps<Coeff = u32>,
-        T: Trace,
-    {
+    ) -> Result<Vec<Polynomial>, F4Error> {
         clock.check()?;
-        self.build_interreduction::<T>(options, clock)?;
+        self.build_interreduction::<T>(clock)?;
         if T::RECORDS {
             self.report.send_rows(self.nvars, trace);
         }
@@ -752,24 +765,30 @@ impl<L: Lanes> F4State<L> {
             &mut self.ws,
             clock,
         )?;
-        self.check_memory(limits.memory, trace)?;
         if T::RECORDS {
             self.report.send_returned(&self.basis, &self.batch, trace);
         }
-        Ok(convert_out(ring, &self.basis, &self.batch, &self.sym_table))
+        self.check_memory(limits.memory, trace)?;
+        // The final rows can share space with buffers from earlier batches.
+        self.ws.shrink();
+        if limits.memory.is_some() {
+            self.pairs = PairSet::new();
+            self.update_ws.clear();
+            self.update_ws.shrink();
+            self.batch.shrink();
+            self.sym_table.shrink();
+        }
+        let room = self.remaining_memory(limits.memory, trace)?;
+        convert_out(ring, &self.basis, &self.batch, &self.sym_table, clock, room)
     }
 
-    fn build_interreduction<T: Trace>(
-        &mut self,
-        options: &F4Options,
-        clock: &mut Deadline,
-    ) -> Result<(), F4Error> {
+    fn build_interreduction<T: Trace>(&mut self, clock: &mut Deadline) -> Result<(), F4Error> {
         self.sym_table.clear();
-        let mut sym =
-            symbolic::preprocess_basis(&self.basis, &mut self.sym_table, &options.strategy, clock)?;
-        matrix::build(&mut sym, &self.basis, &mut self.batch, &mut self.ws, clock)?;
+        let sym = symbolic::preprocess_basis(&self.basis, &mut self.sym_table, clock)?;
+        let rows = matrix::build(sym, &self.basis, &mut self.batch, &mut self.ws, clock)?;
         if T::RECORDS {
-            self.report.collect_rows(&sym, &self.batch);
+            self.report
+                .collect_rows(&rows, &self.sym_table, &self.batch);
         }
         Ok(())
     }
@@ -784,7 +803,6 @@ struct Report {
     rows: Vec<BatchRow>,
     mults: Vec<u32>,
     exps: Vec<u32>,
-    assigned: Vec<Option<u32>>,
     insertions: Vec<Insertion>,
     returned: Vec<Returned>,
 }
@@ -795,7 +813,7 @@ impl Report {
     /// The batch keeps no multiplier and no source, and it filters and
     /// sorts the rows, so the entries come from the symbolic rows the
     /// batch names.
-    fn collect_rows<L: Lanes>(&mut self, sym: &Symbolic<'_, L>, batch: &Batch) {
+    fn collect_rows<L: Lanes>(&mut self, rows: &[RawRow], table: &MonomialTable<L>, batch: &Batch) {
         self.rows.clear();
         self.mults.clear();
         let pivots = batch
@@ -809,12 +827,12 @@ impl Report {
             .enumerate()
             .map(|(slot, row)| (RowId::Lower(slot as u32), row));
         for (place, row) in pivots.chain(lower) {
-            let raw = sym.rows[row.raw() as usize];
+            let raw = rows[row.raw() as usize];
             self.rows.push(BatchRow {
                 place,
                 source: raw.source,
             });
-            sym.table.unpack(raw.mult, &mut self.exps);
+            table.unpack(raw.mult, &mut self.exps);
             self.mults.extend_from_slice(&self.exps);
         }
     }
@@ -830,18 +848,20 @@ impl Report {
 
     /// Report the elements the batch added to the basis (report 3).
     ///
-    /// `slots` is the number of pivot slots of the batch. Insertion takes
-    /// the new pivots in decreasing slot, so entry `k` is slot
-    /// `slots - 1 - k`.
-    fn send_insertions<T: Trace>(&mut self, slots: u32, trace: &mut T) {
+    /// Insertion stops at a unit. Later pivots have no basis index.
+    fn send_insertions<T: Trace>(
+        &mut self,
+        batch: &Batch,
+        mut indices: std::ops::Range<u32>,
+        trace: &mut T,
+    ) {
         self.insertions.clear();
         self.insertions.extend(
-            self.assigned
-                .iter()
-                .enumerate()
-                .map(|(k, &basis)| Insertion {
-                    pivot: slots - 1 - k as u32,
-                    basis,
+            (batch.npiv()..batch.pivot_count())
+                .rev()
+                .map(|pivot| Insertion {
+                    pivot,
+                    basis: indices.next(),
                 }),
         );
         trace.inserted(&self.insertions);
@@ -876,12 +896,8 @@ impl Report {
 /// Seeding stops at the first constant generator, and that generator is
 /// the live element. A batch instead installs the constant as the pivot of
 /// the identity column.
-fn unit_element<L: Lanes>(basis: &Basis<L>, batch: &Batch, seed_unit: bool) -> Returned {
-    if seed_unit {
-        let element = basis.live()[0];
-        let input = basis
-            .source(element)
-            .expect("a seeded element carries its input index");
+fn unit_element<L: Lanes>(basis: &Basis<L>, batch: &Batch) -> Returned {
+    if let Some(input) = basis.source(basis.live()[0]) {
         return Returned::Input(input);
     }
     let slot = (0..batch.pivot_count())
@@ -893,54 +909,28 @@ fn unit_element<L: Lanes>(basis: &Basis<L>, batch: &Batch, seed_unit: bool) -> R
 /// The nonzero entries of every row of one batch.
 fn nonzeros(batch: &Batch) -> u64 {
     let rows = batch.upper().iter().chain(batch.lower());
-    rows.map(|row| u64::from(row.len())).sum()
+    rows.map(|row| row.len() as u64).sum()
 }
 
-/// The bytes the run holds, counting capacities (design section 3.9).
-///
-/// The trace is part of the run, so a recorded run charges its nodes to
-/// the same limit the engine holds to.
-fn held_bytes<L: Lanes, T: Trace>(
-    basis: &Basis<L>,
-    pairs: &PairSet,
-    update_ws: &MonomialTable<L>,
-    sym_table: &MonomialTable<L>,
-    batch: &Batch,
-    ws: &Workspace,
-    trace: &T,
-) -> usize {
-    basis
-        .memory_bytes()
-        .saturating_add(pairs.memory_bytes())
-        .saturating_add(update_ws.memory_bytes())
-        .saturating_add(sym_table.memory_bytes())
-        .saturating_add(batch.bytes())
-        .saturating_add(ws.bytes())
-        .saturating_add(trace.held_bytes())
-}
-
-/// Report whether `held` bytes fit the budget.
-fn within(held: usize, memory: Option<usize>) -> bool {
-    memory.is_none_or(|limit| held <= limit)
-}
-
-/// Stop the run when `held` bytes pass the budget.
-fn check_memory(held: usize, memory: Option<usize>) -> Result<(), F4Error> {
-    if within(held, memory) {
-        return Ok(());
+// Counting all retained row buffers is linear in the largest batch.
+fn check_memory(limit: Option<usize>, bytes: impl FnOnce() -> usize) -> Result<(), F4Error> {
+    if limit.is_some_and(|max| bytes() > max) {
+        return Err(F4Error::MemoryLimitExceeded);
     }
-    Err(F4Error::MemoryLimitExceeded)
+    Ok(())
 }
 
 /// The largest exponent any generator holds.
-fn max_exponent(generators: &[Polynomial]) -> u32 {
-    generators
-        .iter()
-        .flat_map(|poly| poly.terms())
-        .flat_map(|(_, exps)| exps.iter().copied())
-        .map(u32::from)
-        .max()
-        .unwrap_or(0)
+fn max_exponent(generators: &[Polynomial], clock: &mut Deadline) -> Result<u32, F4Error> {
+    let mut max = 0;
+    for generator in generators {
+        clock.tick()?;
+        for (_, exps) in generator.terms() {
+            clock.tick()?;
+            max = max.max(exps.iter().copied().max().unwrap_or(0));
+        }
+    }
+    Ok(u32::from(max))
 }
 
 /// Intern the generators into the basis table (design section 2.1).
@@ -950,16 +940,19 @@ fn max_exponent(generators: &[Polynomial]) -> u32 {
 fn intern_generators<L: Lanes>(
     generators: &[Polynomial],
     table: &mut MonomialTable<L>,
+    clock: &mut Deadline,
 ) -> Result<Vec<InputPoly>, F4Error> {
     let mut inputs = Vec::new();
-    basis::reserve(&mut inputs, generators.len())?;
+    reserve(&mut inputs, generators.len())?;
     let mut exps: Vec<u32> = Vec::new();
     for poly in generators {
+        clock.tick()?;
         let mut monos = Vec::new();
         let mut coeffs = Vec::new();
-        basis::reserve(&mut monos, poly.terms().len())?;
-        basis::reserve(&mut coeffs, poly.terms().len())?;
+        reserve(&mut monos, poly.terms().len())?;
+        reserve(&mut coeffs, poly.terms().len())?;
         for (coeff, term) in poly.terms() {
+            clock.tick()?;
             exps.clear();
             exps.extend(term.iter().map(|&e| u32::from(e)));
             monos.push(table.intern(&exps)?);
@@ -985,20 +978,31 @@ fn convert_out<L: Lanes>(
     basis: &Basis<L>,
     batch: &Batch,
     table: &MonomialTable<L>,
-) -> Vec<Polynomial> {
+    clock: &mut Deadline,
+    room: Option<usize>,
+) -> Result<Vec<Polynomial>, F4Error> {
     let elements = basis.live().len() as u32;
+    let term_bytes = size_of::<Term>() + heap_exps_bytes(ring.nvars());
+    let mut bytes = size_of::<Polynomial>()
+        .saturating_mul(elements as usize)
+        .saturating_add(size_of::<u32>().saturating_mul(ring.nvars()));
+    check_memory(room, || bytes)?;
     let mut out = Vec::with_capacity(elements as usize);
-    let mut exps: Vec<u32> = Vec::new();
+    let mut exps = Vec::with_capacity(ring.nvars());
     for row in batch.upper() {
+        clock.tick()?;
         if row.raw() >= elements {
             continue;
         }
         let cols = batch.row_columns(row);
-        let (vals, _) = batch.row_coeffs(row, basis);
+        let vals = batch.row_coeffs(row, basis);
+        bytes = bytes.saturating_add(term_bytes.saturating_mul(cols.len()));
+        check_memory(room, || bytes)?;
         let mut terms: Vec<Term> = Vec::with_capacity(cols.len());
         // A row's columns ascend, so its monomials descend. A polynomial
         // holds its terms ascending.
         for (&col, &val) in cols.iter().zip(vals).rev() {
+            clock.tick()?;
             table.unpack(batch.column(col), &mut exps);
             let mono: Exps = exps.iter().map(|&e| e as u16).collect();
             terms.push(Term {
@@ -1008,7 +1012,7 @@ fn convert_out<L: Lanes>(
         }
         out.push(Polynomial::from_sorted_terms(ring.clone(), terms));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1020,10 +1024,187 @@ mod tests {
         PolynomialRing::prime_field(32003, names).expect("32003 is prime")
     }
 
+    #[test]
+    fn output_conversion_reserves_exponent_scratch() {
+        let ring = ring(12);
+        let basis = Basis::new(MonomialTable::<Lanes8>::new(ring.nvars()));
+        let batch = Batch::default();
+        let convert = |room| {
+            convert_out(
+                &ring,
+                &basis,
+                &batch,
+                basis.table(),
+                &mut Deadline::none(),
+                Some(room),
+            )
+        };
+        let bytes = size_of::<u32>() * ring.nvars();
+        assert_eq!(convert(bytes - 1), Err(F4Error::MemoryLimitExceeded));
+        assert_eq!(convert(bytes), Ok(Vec::new()));
+    }
+
     fn parse(ring: &PolynomialRing, text: &str) -> Polynomial {
         ring.parse_polynomial(text).expect("the syntax holds")
     }
 
+    fn schedule_limits() -> ComputeLimits {
+        ComputeLimits {
+            threads: Some(1),
+            ..ComputeLimits::default()
+        }
+    }
+
+    fn schedule_polynomials(ring: &PolynomialRing, texts: &[&str]) -> Vec<Polynomial> {
+        texts.iter().map(|text| parse(ring, text)).collect()
+    }
+
+    fn schedule_input(
+        prime: u64,
+        variables: &[&str],
+        texts: &[&str],
+    ) -> (PolynomialRing, Vec<Polynomial>) {
+        let ring = PolynomialRing::prime_field(prime, variables.iter().copied()).unwrap();
+        let input = schedule_polynomials(&ring, texts);
+        (ring, input)
+    }
+
+    fn assert_scheduled_basis(
+        ring: &PolynomialRing,
+        input: &[Polynomial],
+        limits: &ComputeLimits,
+        plan: &Plan,
+        expected: &[&str],
+    ) -> (RunCounters, RunCounters) {
+        let expected = schedule_polynomials(ring, expected);
+        let actual = apply(ring, input, limits, plan).unwrap();
+        assert_eq!(actual, expected);
+        let (cold, cold_counts) = solve(ring, input, limits).unwrap();
+        assert_eq!(cold, expected);
+        let (warm, warm_counts) =
+            dispatch(ring, input, limits, &mut NoTrace, Schedule::apply(plan)).unwrap();
+        assert_eq!(warm, expected);
+        (warm_counts, cold_counts)
+    }
+
+    #[test]
+    fn a_matching_schedule_replays_the_pair_batches() {
+        let input = ["x^2 + y", "x*y + 2"];
+        let expected = ["x^2 + y", "x*y + 2", "y^2 - 2*x"];
+        let limits = schedule_limits();
+        let (ring, input_at_five) = schedule_input(5, &["x", "y"], &input);
+        let (learned, plan) = learn(&ring, &input_at_five, &limits).unwrap();
+        assert_eq!(learned, schedule_polynomials(&ring, &expected));
+
+        let (ring, input_at_seven) = schedule_input(7, &["x", "y"], &input);
+        let (warm, cold) =
+            assert_scheduled_basis(&ring, &input_at_seven, &limits, &plan, &expected);
+        assert!(warm.replayed_batches > 0);
+        assert_eq!(warm.replayed_batches + 1, cold.batches);
+    }
+
+    #[test]
+    fn a_changed_pivot_tail_leaves_a_cold_suffix() {
+        let input = ["x^2 + x + y", "x*y + 8*y + 1"];
+        let limits = schedule_limits();
+        let (ring, input_at_seven) = schedule_input(7, &["x", "y"], &input);
+        let (learned, plan) = learn(&ring, &input_at_seven, &limits).unwrap();
+        assert_eq!(
+            learned,
+            schedule_polynomials(&ring, &["x^2 + x + y", "x*y + y + 1", "y^2 - x"])
+        );
+
+        let (ring, input_at_eleven) = schedule_input(11, &["x", "y"], &input);
+        let expected = ["x^2 + x + y", "x*y + 8*y + 1", "y^2 - x + y + 7"];
+        let (warm, cold) =
+            assert_scheduled_basis(&ring, &input_at_eleven, &limits, &plan, &expected);
+        assert_eq!(warm.replayed_batches, 1);
+        assert!(cold.batches > 2);
+    }
+
+    #[test]
+    fn a_duplicate_after_monic_scaling_disables_the_schedule() {
+        let variables = ["x", "y", "u", "v"];
+        let input = ["u + v", "2*u + 16*v", "x^2 + y", "x*y + 2"];
+        let limits = schedule_limits();
+        let (ring, input_at_eleven) = schedule_input(11, &variables, &input);
+        let (learned, plan) = learn(&ring, &input_at_eleven, &limits).unwrap();
+        let expected = ["x^2 + y", "x*y + 2", "y^2 - 2*x", "u", "v"];
+        assert_eq!(learned, schedule_polynomials(&ring, &expected));
+
+        let (ring, input_at_seven) = schedule_input(7, &variables, &input);
+        let expected = ["x^2 + y", "x*y + 2", "y^2 - 2*x", "u + v"];
+        let (warm, cold) =
+            assert_scheduled_basis(&ring, &input_at_seven, &limits, &plan, &expected);
+        assert!(cold.batches > 1);
+        assert_eq!(warm.replayed_batches, 0);
+    }
+
+    #[test]
+    fn an_unlucky_prime_continues_into_a_wider_lane() {
+        let variables = ["x", "y", "u"];
+        let limits = schedule_limits();
+        let systems = [
+            (
+                ["x^100*y^30 - 1", "x^30*y^100 - 1"],
+                ["y^170 - x^40", "x^30*y^100 - 1", "x^70 - y^70", "u + 2"],
+            ),
+            (
+                ["x^20000*y^6000 - 1", "x^6000*y^20000 - 1"],
+                [
+                    "y^34000 - x^8000",
+                    "x^6000*y^20000 - 1",
+                    "x^14000 - y^14000",
+                    "u + 2",
+                ],
+            ),
+        ];
+        for ([first, second], expected) in systems {
+            // The remainder at u = -2 is 7. Only the run over F_7 reaches the wide pairs.
+            let input = ["u^2 + u + 5", "u + 2", first, second];
+            let (eleven, input_at_eleven) = schedule_input(11, &variables, &input);
+            let (learned, plan) = learn(&eleven, &input_at_eleven, &limits).unwrap();
+            assert_eq!(learned, schedule_polynomials(&eleven, &["1"]));
+
+            let (seven, input_at_seven) = schedule_input(7, &variables, &input);
+            let (_, cold) =
+                assert_scheduled_basis(&seven, &input_at_seven, &limits, &plan, &expected);
+            assert_eq!(cold.lane_restarts, 1);
+
+            let (learned, wider_plan) = learn(&seven, &input_at_seven, &limits).unwrap();
+            assert_eq!(learned, schedule_polynomials(&seven, &expected));
+            assert_eq!(
+                apply(&eleven, &input_at_eleven, &limits, &wider_plan).unwrap(),
+                schedule_polynomials(&eleven, &["1"])
+            );
+        }
+    }
+
+    #[test]
+    fn first_prime_deduplication_gives_the_same_lift_at_each_thread_count() {
+        use crate::compute::modular::primes::FIRST;
+        use crate::{Backend, ComputeOptions, RationalOptions};
+
+        let ring = PolynomialRing::rationals(["x", "y", "u", "v"]).unwrap();
+        let duplicate = format!("u + {}*v", FIRST + 1);
+        let generators = ["u + v", duplicate.as_str(), "x^2 + y", "x*y + 2"]
+            .map(|text| ring.parse_polynomial(text).unwrap());
+        let ideal = ring.ideal(generators).unwrap();
+        let expected = ["x^2 + y", "x*y + 2", "y^2 - 2*x", "u", "v"]
+            .map(|text| ring.parse_polynomial(text).unwrap());
+        let run = |threads| {
+            let options = RationalOptions::new()
+                .compute(ComputeOptions::new().backend(Backend::F4).threads(threads));
+            ideal.groebner_basis(options).unwrap()
+        };
+
+        let one = run(1);
+        let four = run(4);
+        assert_eq!(&*one, &expected);
+        assert_eq!(&*four, &expected);
+        assert_eq!(one.lift(), four.lift());
+        assert_eq!(one.lift().unwrap().primes_discarded, 1);
+    }
     #[test]
     fn the_run_counters_report_the_work() {
         let ring = ring(3);

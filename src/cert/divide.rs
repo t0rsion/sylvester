@@ -54,37 +54,40 @@ pub(crate) fn divide(
         let live = quotient_terms + work.terms.len() + remainder.terms.len();
         budget.check(divisors.len() + 2, live)?;
 
-        let mut step = None;
-        for (index, g) in divisors.iter().enumerate() {
-            let Some(lead_g) = g.lt() else { continue };
-            if lead_g.mono.nvars() != lead.mono.nvars() {
-                continue;
-            }
-            let Some(mono) = lead.mono.quotient(&lead_g.mono) else {
-                continue;
-            };
-            let coeff = lead.coeff.div(lead_g.coeff, ops.modulus());
-            step = Some((index, Term { coeff, mono }));
-            break;
-        }
+        let step = reduction_step(&lead, divisors, ops);
 
         match step {
             Some((index, term)) => {
-                work = work.sub_scaled(&divisors[index], &term.coeff, &term.mono, ops);
+                work.cancel_lead(&divisors[index], &term)?;
                 debug_assert!(
                     work.lm().is_none_or(|lm| *lm < lead.mono),
                     "a reduction step must lower the leading monomial"
                 );
-                let before = quotients[index].terms.len();
-                quotients[index].push_term(term, ops);
-                quotient_terms = (quotient_terms + quotients[index].terms.len()) - before;
+                quotients[index].terms.push(term);
+                quotient_terms += 1;
             }
             None => {
                 let Some(term) = work.pop_lt() else { break };
-                remainder.push_term(term, ops);
+                remainder.terms.push(term);
             }
         }
     }
 
+    // The leads decrease strictly, as do the quotients for a fixed divisor.
+    for poly in quotients.iter_mut().chain([&mut remainder]) {
+        poly.terms.reverse();
+    }
     Ok((quotients, remainder))
+}
+
+fn reduction_step(lead: &Term, divisors: &[Polynomial], ops: &PrimeOps) -> Option<(usize, Term)> {
+    divisors.iter().enumerate().find_map(|(index, divisor)| {
+        let lead_divisor = divisor.lt()?;
+        if lead_divisor.mono.nvars() != lead.mono.nvars() {
+            return None;
+        }
+        let mono = lead.mono.quotient(&lead_divisor.mono)?;
+        let coeff = lead.coeff.div(lead_divisor.coeff, ops.modulus());
+        Some((index, Term { coeff, mono }))
+    })
 }

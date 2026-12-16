@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 
 use super::Ctx;
-use super::arith::{Exp, MAX_EXP, Mono, Poly, Term, charge_monos, is_prime};
+use super::arith::{Exp, MAX_EXP, Mono, Poly, SupportEntry, Term, charge_monos, is_prime};
 use crate::verify::error::{BinaryFault, Cap, Location, PolyFault, PoolFault, VerifyError};
 use crate::verify::limits::Meter;
 
@@ -150,6 +150,20 @@ pub(super) fn capped(value: u64, limit: usize, cap: Cap) -> Result<usize, Verify
         return Err(VerifyError::CapExceeded { cap, limit });
     }
     Ok(value as usize)
+}
+
+/// Add a decoded count to its running cap.
+pub(super) fn add_count(
+    total: &mut usize,
+    count: usize,
+    limit: usize,
+    cap: Cap,
+) -> Result<(), VerifyError> {
+    *total = total
+        .checked_add(count)
+        .filter(|&next| next <= limit)
+        .ok_or(VerifyError::CapExceeded { cap, limit })?;
+    Ok(())
 }
 
 /// Return an error if an index does not address an element.
@@ -407,13 +421,12 @@ fn pool_support(
     }
     let support = support as usize;
     ctx.meter.charge(1 + support as u64)?;
-    *entries_total += support;
-    if *entries_total > ctx.limits.max_pool_entries {
-        return Err(VerifyError::CapExceeded {
-            cap: Cap::PoolEntries,
-            limit: ctx.limits.max_pool_entries,
-        });
-    }
+    add_count(
+        entries_total,
+        support,
+        ctx.limits.max_pool_entries,
+        Cap::PoolEntries,
+    )?;
     if support > reader.remaining() {
         return Err(VerifyError::MalformedBinary {
             reason: BinaryFault::Truncated,
@@ -428,10 +441,15 @@ fn pool_entries(
     index: usize,
     support: usize,
     ctx: &mut Ctx<'_>,
-) -> Result<Vec<(u32, Exp)>, VerifyError> {
+) -> Result<Vec<SupportEntry>, VerifyError> {
     let mut entries = Vec::with_capacity(support);
     for _ in 0..support {
-        entries.push(pool_entry(reader, index, entries.last().copied(), ctx)?);
+        entries.push(pool_entry(
+            reader,
+            index,
+            entries.last().copied().map(SupportEntry::variable),
+            ctx,
+        )?);
     }
     Ok(entries)
 }
@@ -439,9 +457,9 @@ fn pool_entries(
 fn pool_entry(
     reader: &mut Reader<'_>,
     index: usize,
-    previous: Option<(u32, Exp)>,
+    previous: Option<u32>,
     ctx: &mut Ctx<'_>,
-) -> Result<(u32, Exp), VerifyError> {
+) -> Result<SupportEntry, VerifyError> {
     let variable = reader.varint(&mut ctx.meter)?;
     if variable >= ctx.nvars as u64 {
         return Err(VerifyError::Pool {
@@ -449,7 +467,7 @@ fn pool_entry(
             fault: PoolFault::VariableOutOfRange { variable },
         });
     }
-    if previous.is_some_and(|(last, _)| variable <= last as u64) {
+    if previous.is_some_and(|last| variable <= last as u64) {
         return Err(VerifyError::Pool {
             index,
             fault: PoolFault::VariableNotIncreasing,
@@ -468,7 +486,7 @@ fn pool_entry(
             fault: PoolFault::ExponentTooLarge { exponent },
         });
     }
-    Ok((variable as u32, exponent as Exp))
+    Ok(SupportEntry::new(variable as u32, exponent as Exp))
 }
 
 fn check_pool_order(
@@ -521,6 +539,7 @@ fn input_poly(
     ctx: &mut Ctx<'_>,
 ) -> Result<Poly, VerifyError> {
     let term_count = input_term_count(reader, terms_total, ctx)?;
+    ctx.meter.hold(term_count)?;
     let mut terms = Vec::with_capacity(term_count);
     let mut previous = None;
     for term in 0..term_count {
@@ -529,7 +548,6 @@ fn input_poly(
         terms.push(entry);
         previous = Some(pool_index);
     }
-    ctx.meter.hold(term_count)?;
     Ok(Poly::new(terms))
 }
 
@@ -544,13 +562,12 @@ fn input_term_count(
         ctx.limits.max_terms_per_poly,
         Cap::TermsPerPolynomial,
     )?;
-    *terms_total += count;
-    if *terms_total > ctx.limits.max_total_terms {
-        return Err(VerifyError::CapExceeded {
-            cap: Cap::TotalTerms,
-            limit: ctx.limits.max_total_terms,
-        });
-    }
+    add_count(
+        terms_total,
+        count,
+        ctx.limits.max_total_terms,
+        Cap::TotalTerms,
+    )?;
     if count > reader.remaining() {
         return Err(VerifyError::MalformedBinary {
             reason: BinaryFault::Truncated,
@@ -590,4 +607,23 @@ fn input_term(
     }
     let mono = pool.take(pool_index, &mut ctx.meter)?;
     Ok((Term { coeff, mono }, pool_index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_count_reports_its_cap_on_overflow() {
+        let limit = usize::MAX;
+        let mut total = limit - 1;
+        let cap = Cap::TotalTerms;
+        add_count(&mut total, 1, limit, cap).unwrap();
+        assert_eq!(total, limit);
+        assert_eq!(
+            add_count(&mut total, 1, limit, cap),
+            Err(VerifyError::CapExceeded { cap, limit })
+        );
+        assert_eq!(total, limit);
+    }
 }

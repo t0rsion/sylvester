@@ -1,7 +1,6 @@
 """The ideal and the basis: computation, the sequence protocol, division."""
 
 import pytest
-
 import sylvester
 
 

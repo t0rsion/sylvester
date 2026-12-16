@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from importlib import import_module
+from operator import index
 from typing import Any
 
 from . import Polynomial, PolynomialRing
@@ -45,19 +46,19 @@ def _generator_names(sympy: Any, poly: Any) -> list[str]:
     return names
 
 
-def _source_domain(sympy: Any, poly: Any) -> tuple[str, int | None]:
-    """Classify a supported SymPy coefficient domain."""
+def _source_modulus(sympy: Any, poly: Any) -> int | None:
+    """Return the prime modulus, or None for QQ and ZZ."""
 
     domain = poly.domain
     if domain.is_FiniteField:
-        modulus = domain.mod
-        if not isinstance(modulus, int) or not sympy.isprime(modulus):
+        modulus = index(domain.mod)
+        if not sympy.isprime(modulus):
             raise ValueError(
                 f"unsupported SymPy finite-field modulus {modulus}; use a prime p"
             )
-        return "prime", modulus
+        return modulus
     if domain.is_RationalField or domain.is_IntegerRing:
-        return "rational", None
+        return None
     raise ValueError(
         f"unsupported SymPy coefficient domain {domain}; use QQ, ZZ, or GF(p)"
     )
@@ -72,7 +73,6 @@ def _coefficient(sympy: Any, value: Any) -> int | tuple[int, int]:
 
 
 def _target_ring(
-    source_kind: str,
     source_modulus: int | None,
     names: list[str],
     ring: PolynomialRing | None,
@@ -80,7 +80,7 @@ def _target_ring(
     """Infer a ring or validate the supplied ring against the source."""
 
     if ring is None:
-        if source_kind == "prime":
+        if source_modulus is not None:
             return PolynomialRing.prime_field(source_modulus, names)
         return PolynomialRing.rationals(names)
     if not isinstance(ring, PolynomialRing):
@@ -90,7 +90,7 @@ def _target_ring(
             "SymPy generator names and order must match the Sylvester ring"
         )
 
-    if source_kind == "prime":
+    if source_modulus is not None:
         if ring.modulus is None:
             raise ValueError(
                 "a SymPy GF(p) polynomial is incompatible with a rational "
@@ -119,8 +119,7 @@ def from_sympy(
         raise TypeError("from_sympy expects a sympy.Poly value")
 
     names = _generator_names(sympy, poly)
-    source_kind, source_modulus = _source_domain(sympy, poly)
-    ring = _target_ring(source_kind, source_modulus, names, ring)
+    ring = _target_ring(_source_modulus(sympy, poly), names, ring)
 
     terms = [
         (_coefficient(sympy, coefficient), list(exponents))

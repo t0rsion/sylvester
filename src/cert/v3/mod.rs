@@ -187,7 +187,7 @@ impl Pool {
         }
         for (position, slot) in index.values_mut().enumerate() {
             *slot =
-                u32::try_from(position).map_err(|_| RunError::Compute(ComputeError::TableFull))?;
+                u32::try_from(position).map_err(|_| RunError::Compute(ComputeError::IndexLimit))?;
         }
         Ok(Pool { index, width })
     }

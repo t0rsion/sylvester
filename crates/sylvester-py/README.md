@@ -18,9 +18,13 @@ Download the wheel for the Python version and platform from the project's
 python -m pip install WHEEL_FILE
 ```
 
-The wheel requires CPython 3.10 or later and uses the CPython `abi3`.
+The `abi3` wheels target CPython 3.10 or later with the GIL.
+Match the platform tag in the filename to the host. Free-threaded
+CPython and PyPy require different wheels.
 
-To build from a checkout, create a virtual environment and run:
+## Build from a checkout
+
+From the repository root, create a virtual environment and install the extension.
 
 ```sh
 python -m venv .venv
@@ -63,16 +67,18 @@ The same constructors work over the rational numbers:
 ```python
 from fractions import Fraction
 
-ring = sylvester.PolynomialRing.rationals(["x", "y"])
-x, y = ring.gens
-f = Fraction(1, 2) * x + y
-assert f == ring.parse("1/2*x + y")
+qring = sylvester.PolynomialRing.rationals(["x", "y"])
+qx, qy = qring.gens
+qf = Fraction(1, 2) * qx + qy
+assert qf == qring.parse("1/2*x + y")
 ```
 
 ## Rings and polynomials
 
 `PolynomialRing.prime_field(p, variables)` constructs a ring over `F_p`.
-`p` must be prime. `PolynomialRing.rationals(variables)` constructs a ring
+The prime `p` is at most `2^31 - 1`. A ring has at most 256 variables,
+and each exponent is at most 65,535.
+`PolynomialRing.rationals(variables)` constructs a ring
 over `Q`. Each ring owns its variables, grevlex order, and coefficient domain.
 
 The ring methods are:
@@ -167,8 +173,8 @@ and `dimension` gives their count.
 ```python
 ring = sylvester.PolynomialRing.prime_field(101, ["x", "y"])
 x, y = ring.gens
-basis = ring.ideal([x**2, y**2]).groebner_basis()
-quotient = basis.finite_quotient(timeout=2.0, memory_limit=16 << 20)
+quotient_basis = ring.ideal([x**2, y**2]).groebner_basis()
+quotient = quotient_basis.finite_quotient(timeout=2.0, memory_limit=16 << 20)
 
 assert quotient.dimension == 4
 residue = quotient.reduce(x**3 + x * y + 1)
@@ -190,6 +196,12 @@ for an out-of-range index. Univariate coefficients are constant-term first,
 with ordinary zero coefficients. Every quotient operation accepts `timeout`
 and `memory_limit`.
 
+`quotient.parametrize(a)` returns a `Parametrization` if the powers of
+`a` span the quotient. Its `minimal_polynomial` is the equation for the
+parameter. The list `variable_polynomials` expresses each variable in
+that parameter, in ring order. Otherwise the method returns `None`.
+See the [quotient tutorial](https://github.com/t0rsion/sylvester/blob/main/docs/finite-quotient.md).
+
 The quotient is defined by the basis supplied to `finite_quotient`. Over `Q`,
 the rational lift determines what that basis establishes about the input
 ideal.
@@ -205,10 +217,10 @@ same over its confirming primes and establishes nothing about the input ideal.
 basis is the reduced Gröbner basis of an ideal containing the input ideal.
 It does not establish equality with the input ideal.
 
-`ideal.check_basis_equality(basis)` performs the exact rational check and
-returns a `RationalEqualityCheck` with the input, basis, origin cofactors, and
-metrics. `ResultEnvelope.from_checked_rational` records its `"equals_input"`
-claim for later inspection.
+`ideal.check_basis_equality(basis)` performs the exact equality check over
+either supported domain. It returns an `EqualityCheck` with the input, basis,
+origin cofactors, and metrics. `ResultEnvelope.from_checked_rational` accepts
+only a rational `EqualityCheck` and records its `"equals_input"` claim.
 
 `ResultEnvelope` stores input and basis expressions, ring metadata, an
 untrusted provenance claim, and optional certificate bytes. It
@@ -225,14 +237,76 @@ saved = record.to_json(timeout=1.0, memory_limit=1 << 20)
 loaded = sylvester.ResultEnvelope.from_json(saved)
 assert loaded.claimed_provenance == "unverified"
 checked = loaded.verify_prime(max_bytes=1 << 20, max_work_units=1 << 20)
+assert checked.basis.contains(f)
+assert checked.basis.normal_form(f).is_zero()
 ```
 
 Loading a record keeps `claimed_provenance` as data. `verify_prime` verifies
 the stored certificate under configurable verifier caps and checks that the
 accepted input and basis match the record. `verify_rational` does the same
-for a record that holds a `sylv-gb-cert-v3` certificate. The record exposes
+for a record that holds a `sylv-gb-cert-v3` certificate. Both methods accept
+`timeout` and `memory_limit` for the whole operation, including record
+matching. The verifier caps still apply. The returned `basis` is a
+`GroebnerBasis`. It supports queries without recomputing the basis.
+The record exposes
 `domain`, `variables`, `input`, `basis`, `claimed_provenance`, and
 `certificate`.
+
+To check exact ideal equality without a certificate, use
+`ideal.check_basis_equality(basis)` over either domain. For a saved record,
+use `check_prime()` over a prime field or `check_rational()` over the
+rationals. Both ignore the provenance claim and return an `EqualityCheck`.
+Its `basis` is the checked basis. Each row of `origins` expresses one basis
+element in the input generators.
+
+## Request a Lean proof
+
+Compute a basis and save it with its generators. This step needs no Lean
+installation.
+
+```python
+from pathlib import Path
+
+import sylvester
+
+ring = sylvester.PolynomialRing.prime_field(5, ["x", "y"])
+x, y = ring.gens
+ideal = ring.ideal([x + y - 3, x * y - 2])
+basis = ideal.groebner_basis()
+record = sylvester.ResultEnvelope.from_prime(ideal, basis)
+Path("pairs.json").write_bytes(record.to_json())
+assert record.points() == [[1, 2], [2, 1]]
+```
+
+For a prime-field record, `points()` evaluates the input and basis on
+the whole grid. The lists must have the same solutions. The method returns
+coordinates in variable order, sorted lexicographically. Equal point sets
+do not imply ideal equality. The default `max_points=4096` caps all
+assignments, including nonsolutions.
+
+Over `Q`, use `sylvester.ResultEnvelope.from_rational(ideal, basis)`.
+To prove a consequence later, reload the record and choose an expression.
+
+```python
+from pathlib import Path
+
+import sylvester
+
+record = sylvester.ResultEnvelope.from_json(Path("pairs.json").read_bytes())
+proof = record.lean_receipt(namespace="Cubes", reduce="x^3+y^3")
+Path("Cubes.lean").write_text(proof, encoding="utf-8")
+```
+
+The default `claim="ideal"` proves ideal equality with Mathlib. The
+optional `reduce` argument adds a congruence and an equality on solutions.
+Pass a sequence such as `reduce=["x^2+y^2", "x^3+y^3"]` to share the
+ideal proof. The corresponding equalities are `reduce_eq_1` and `reduce_eq_2`.
+For a small prime field, `claim="points"` classifies solutions by an
+explicit list. Its `max_points` limit covers all assignments.
+
+In a Mathlib project, run `lake env lean Cubes.lean` to check the proof.
+The [worked example](https://github.com/t0rsion/sylvester/blob/main/docs/lean-receipts.md) imports both claims
+and uses them in one theorem.
 
 ## Certificates and verifier caps
 
@@ -258,9 +332,10 @@ verified = sylvester.verify(
 The byte caps cover certificate input, intermediate data, and live verifier
 data. `max_work_units` bounds verifier work. An exhausted cap raises
 `LimitExceeded`, which sets `limit` and `cap` (the name of the cap). A
-passed deadline raises `Timeout`. Certificate schemas store
-variable positions rather than names, so `VerifiedGroebnerBasis` prints its
-polynomials with synthetic names `x1`, `x2`, and so on.
+passed deadline raises `Timeout`. Raw certificates store variable positions.
+The standalone verifiers use `x1`, `x2`, and so on. On a `ResultEnvelope`,
+`verify_prime()` and `verify_rational()` return polynomials with the record's
+variable names. The certificate does not establish the names.
 
 ## Rational certificates
 
@@ -326,7 +401,7 @@ Use `timeout` to bound a background call.
 ## Optional SymPy adapter
 
 The adapter is separate from `sylvester` and does not import SymPy at package
-import time. Install the optional dependency with `python -m pip install sympy`,
+import time. Install it with `python -m pip install 'sympy>=1.14,<2'`,
 or install the `sympy` extra from a source checkout:
 
 ```sh
@@ -359,19 +434,24 @@ Named library exceptions subclass `sylvester.SylvesterError`. Input errors
 also subclass `ValueError`. Budget exhaustion and structural limits subclass
 `RuntimeError`.
 
+Argument conversion can raise `TypeError` or `OverflowError` directly.
+`points()` raises `ValueError` for a rational record or mismatched point
+sets. A positive-dimensional basis raises `ValueError` in `finite_quotient()`.
+
 | class | raised for |
 |---|---|
 | `RingError` | a ring or a polynomial the domain rejects |
 | `ParseError` | text the ring cannot read |
-| `BasisError` | a supplied list that is not a reduced Gröbner basis |
-| `CertificateInvalid` | certificate bytes the verifier rejects, or a rational candidate whose certificate the verifier rejects on a finding that refutes it |
+| `BasisError` | failed basis validation or a failed ideal inclusion |
+| `RecordError` | a malformed record, a missing certificate, or a record check in the wrong coefficient domain |
+| `CertificateInvalid` | certificate rejection or a mismatch between the certificate and the saved record |
 | `Inconclusive` | a rational candidate that no tried prime confirmed, or whose computed auxiliary basis the verifier rejected, which is not a refutation |
 | `Timeout` | a deadline passed before the operation finished |
 | `MemoryLimitExceeded` | live data passed `memory_limit` |
-| `LimitExceeded` | a degree, exponent, monomial table, prime sequence, or verifier cap reached its bound |
+| `LimitExceeded` | a degree, exponent, index, monomial table, prime sequence, point grid, or certificate reached its limit |
 | `InternalDefect` | the crate contradicted itself, including a rejection that only a defect of the writer explains |
 
 `Timeout` and `MemoryLimitExceeded` subclass `BudgetExhausted`.
-`BasisError` exposes `index`, `left`, and `right`; the
-attributes identify the first element or critical pair reported by basis
-validation. A polynomial from another ring raises `RingError`.
+`BasisError.index` identifies the input generator or basis element that
+failed the check. `left` and `right` identify a failing critical pair.
+A polynomial from another ring raises `RingError`.

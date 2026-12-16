@@ -205,9 +205,9 @@ the per-commit optimization log behind those numbers. The gap was
 structural: msolve and Groebner.jl ran F4 with dense block linear algebra,
 while the Macaulay-matrix backend here did sparse elimination without that
 block structure, under a signature discipline that additionally forbade
-some reductions. The F4 replacement removed that backend and replaced it
-engine described above. `benchmarks/gb-comparison/REPORT.md` holds the
-current record. Read the numbers there.
+some reductions. The F4 engine described above replaced that backend.
+The [one-thread comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-16-gate/REPORT.md)
+reports the F4 and msolve timings on the same inputs.
 
 ## F4 termination
 
@@ -313,8 +313,8 @@ These tests compare complete reduced bases, including coefficients. They
 are evidence, not a proof.
 
 The comparison harness checks complete bases against Singular, msolve, and
-Groebner.jl. Its current record is `benchmarks/gb-comparison/REPORT.md`. Frozen
-prior records stay under `benchmarks/gb-comparison/records/`.
+Groebner.jl. The [CLI comparison](https://github.com/t0rsion/sylvester/blob/main/benchmarks/gb-comparison/records/2026-12-13-cli/REPORT.md)
+covers Sylvester, Singular, and msolve over both coefficient domains.
 
 ## Certification boundary
 

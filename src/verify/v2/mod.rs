@@ -51,17 +51,6 @@ pub(super) struct Ctx<'a> {
     nvars: usize,
 }
 
-/// A polynomial as terms of a coefficient and a dense exponent vector.
-pub(crate) type DensePoly = Vec<(u64, Vec<u32>)>;
-
-/// The values a v2 certificate carries, after every check held.
-pub(crate) struct Accepted {
-    pub(crate) modulus: u64,
-    pub(crate) nvars: usize,
-    pub(crate) input: Vec<DensePoly>,
-    pub(crate) basis: Vec<DensePoly>,
-}
-
 /// Verify v2 certificate bytes under the default caps.
 pub fn verify(bytes: &[u8]) -> Result<VerifiedGb, VerifyError> {
     verify_with_limits(bytes, &Limits::default())
@@ -81,11 +70,11 @@ pub fn verify_with_limits(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, V
     if !matches!(&outcome, Err(error) if error.is_exhaustion()) {
         limits.check_deadline()?;
     }
-    crate::verify::from_v2(outcome?, limits)
+    outcome
 }
 
 /// Run the nine obligations of section 7, in order.
-pub(crate) fn check(bytes: &[u8], limits: &Limits) -> Result<Accepted, VerifyError> {
+fn check(bytes: &[u8], limits: &Limits) -> Result<VerifiedGb, VerifyError> {
     if bytes.len() > limits.max_bytes {
         return Err(VerifyError::CapExceeded {
             cap: Cap::Bytes,
@@ -107,11 +96,12 @@ pub(crate) fn check(bytes: &[u8], limits: &Limits) -> Result<Accepted, VerifyErr
     let basis = replay_basis(bytes, &header.sections, &mut pool, &input, &mut ctx)?;
     check_witnesses(bytes, &header.sections, &mut pool, &input, &basis, &mut ctx)?;
 
-    Ok(Accepted {
+    drop(pool);
+    Ok(VerifiedGb {
         modulus: ctx.modulus,
         nvars: ctx.nvars,
-        input: dense(input, ctx.nvars),
-        basis: dense(basis, ctx.nvars),
+        input: dense(input, ctx.nvars, &mut ctx.meter)?,
+        basis: dense(basis, ctx.nvars, &mut ctx.meter)?,
     })
 }
 
@@ -185,9 +175,54 @@ fn check_witnesses(
     Ok(())
 }
 
-fn dense(polys: Vec<Poly>, nvars: usize) -> Vec<DensePoly> {
-    polys
-        .into_iter()
-        .map(|poly| poly.into_dense(nvars))
-        .collect()
+fn dense(
+    polys: Vec<Poly>,
+    nvars: usize,
+    meter: &mut Meter,
+) -> Result<Vec<crate::verify::Poly>, VerifyError> {
+    meter.poll()?;
+    let mut dense = Vec::with_capacity(polys.len());
+    for poly in polys {
+        meter.charge(1)?;
+        dense.push(poly.into_dense(nvars, meter)?);
+    }
+    Ok(dense)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_output_checks_cancellation_after_the_obligations() {
+        let limits = Limits {
+            cancellation: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            ))),
+            ..Limits::default()
+        };
+        assert_eq!(
+            dense(Vec::new(), 0, &mut Meter::new(&limits)),
+            Err(VerifyError::DeadlineExceeded)
+        );
+    }
+
+    #[test]
+    fn dense_output_charges_for_sparse_terms_expanded_to_ring_width() {
+        let limits = Limits {
+            max_work_units: 256,
+            ..Limits::default()
+        };
+        let polynomial = Poly::new(vec![arith::Term {
+            coeff: 1,
+            mono: arith::Mono::default(),
+        }]);
+        assert_eq!(
+            dense(vec![polynomial], 256, &mut Meter::new(&limits)),
+            Err(VerifyError::CapExceeded {
+                cap: Cap::WorkUnits,
+                limit: 256,
+            })
+        );
+    }
 }

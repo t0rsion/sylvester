@@ -36,6 +36,29 @@ fn flat_fraction_has_the_same_field_value_in_both_parsers() {
 }
 
 #[test]
+fn a_long_flat_sum_is_collected_before_it_is_merged() {
+    let ring = PolynomialRing::rationals(["x"]).expect("the name is valid");
+    let text = (0..2_000)
+        .map(|exponent| format!("x^{exponent}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let parsed = ring
+        .parse_polynomial_with_budget(&text, Budget::new())
+        .expect("the sum parses");
+    assert_eq!(parsed.terms().len(), 2_000);
+    assert_eq!(parsed.degree(), Some(1_999));
+}
+
+#[test]
+fn collected_sums_keep_subtraction_and_duplicate_terms_exact() {
+    let ring = PolynomialRing::rationals(["x"]).expect("the name is valid");
+    let parsed = ring
+        .parse_polynomial_with_budget("x + 1/3*x - x + 2", Budget::new())
+        .expect("the sum parses");
+    assert_eq!(parsed.to_string(), "1/3*x + 2");
+}
+
+#[test]
 fn parentheses_and_precedence_expand_products() {
     let ring = PolynomialRing::prime_field(32003, ["x", "y"]).expect("32003 is prime");
     let parsed = ring
